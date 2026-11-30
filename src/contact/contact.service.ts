@@ -16,7 +16,7 @@ export class ContactService {
       data: createContactDto,
     });
 
-    // Send email notification to hassantahir3556@gmail.com
+    // Notify the support inbox (see sendContactNotificationEmail)
     try {
       await this.sendContactNotificationEmail(contact);
     } catch (error) {
@@ -70,7 +70,9 @@ export class ContactService {
 
   private async sendContactNotificationEmail(contact: ContactResponseDto): Promise<void> {
     const subject = `New Contact Form Submission: ${contact.subject}`;
-    const emailReceiver = 'drsam@optimalmd.health';
+    // Website contact form → support inbox. (Was drsam@optimalmd.health: a typo'd
+    // domain with no mail server, so every notification bounced.)
+    const emailReceiver = 'support@formamd.com';
     
     const htmlContent = `
       <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
@@ -122,11 +124,13 @@ Next Steps: Please respond to this inquiry within 1-2 business days as promised 
 This email was automatically generated from the FormaMD contact form.
     `;
 
+    // Reply-To is the visitor, so support can answer with a plain "Reply".
     await this.mailerService.sendEmail(
       emailReceiver,
       subject,
       textContent,
-      htmlContent
+      htmlContent,
+      contact.email,
     );
   }
 

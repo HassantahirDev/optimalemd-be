@@ -105,6 +105,7 @@ export class MailerService implements OnModuleInit {
     subject: string,
     text: string,
     html?: string,
+    replyTo?: string,
   ): Promise<void> {
     try {
       await this.transporter.sendMail({
@@ -113,6 +114,7 @@ export class MailerService implements OnModuleInit {
         subject,
         text,
         html,
+        ...(replyTo ? { replyTo } : {}),
       });
       const note = this.isNoopTransport ? '(no-op transport)' : '';
       console.log(`Email sent successfully to ${to} ${note}`);
