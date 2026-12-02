@@ -27,6 +27,8 @@ export class AppointmentsCleanupService {
         amount: { gt: 0 },
         status: AppointmentStatus.PENDING,
         createdAt: { lt: sixtyMinutesAgo },
+        // Intro calls release their own holds after checking Stripe (IntroCallsService).
+        isIntroCall: false,
       },
       select: { id: true, slotId: true, patientId: true, appointmentDate: true, appointmentTime: true },
     });

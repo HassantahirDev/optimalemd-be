@@ -34,6 +34,7 @@ import { PaymentsModule } from './payments/payments.module';
 import { EmailCheckerModule } from './email-checker/email-checker.module';
 import { PartnersModule } from './partners/partners.module';
 import { SupplementsModule } from './supplements/supplements.module';
+import { IntroCallsModule } from './intro-calls/intro-calls.module';
 
 @Module({
   imports: [
@@ -72,6 +73,7 @@ import { SupplementsModule } from './supplements/supplements.module';
     PaymentsModule,
     PartnersModule,
     SupplementsModule,
+    IntroCallsModule,
   ],
   controllers: [AppController],
   providers: [AppService],

@@ -78,10 +78,11 @@ export class NewSignupService {
     // Check if user exists and get their active status
     const existingUser = await this.prisma.user.findUnique({
       where: { primaryEmail: normalizedEmail },
-      select: { id: true, isActive: true },
+      select: { id: true, isActive: true, isIntroGuest: true },
     });
 
-    const userExists = !!existingUser;
+    // An intro-call guest has no account yet: signup proceeds and upgrades them.
+    const userExists = !!existingUser && !existingUser.isIntroGuest;
     
     // If user exists but is inactive, prevent signup
     if (userExists && existingUser && !existingUser.isActive) {
@@ -983,15 +984,18 @@ export class NewSignupService {
         where: { primaryEmail: normalizedEmail },
       });
 
-      if (existingUserByEmail) {
+      // An intro-call guest (booked with just their details) is upgraded in place
+      // below, so the intro call stays on the same patient record.
+      const upgradingGuest = !!existingUserByEmail?.isIntroGuest;
+      if (existingUserByEmail && !upgradingGuest) {
         throw new BadRequestException('An account with this email address already exists. Please use a different email or try logging in instead.');
       }
 
       // Hash password
       const hashedPassword = await bcrypt.hash(userData.password, 12);
 
-      // Generate patient ID
-      const patientId = await generateNextPatientId(this.prisma);
+      // Generate patient ID (an upgraded guest keeps the one they already have)
+      const patientId = existingUserByEmail?.patientId || (await generateNextPatientId(this.prisma));
 
       // This is the path that actually creates the account during signup (the
       // password step), and it is handed only userData — it never sees the
@@ -1005,9 +1009,8 @@ export class NewSignupService {
         select: { isMedicalMarijuana: true },
       });
 
-      // Create user with only the provided fields
-      const user = await this.prisma.user.create({
-        data: {
+      // Create user with only the provided fields (or upgrade the intro-call guest)
+      const userFields = {
           firstName: userData.firstName,
           lastName: userData.lastName,
           primaryEmail: normalizedEmail, // Use normalized email
@@ -1041,8 +1044,13 @@ export class NewSignupService {
           ...(userData.preferredMethodOfCommunication && { preferredMethodOfCommunication: userData.preferredMethodOfCommunication }),
           ...(userData.disabilityAccessibilityNeeds && { disabilityAccessibilityNeeds: userData.disabilityAccessibilityNeeds }),
           ...(userData.phone && { phone: userData.phone }),
-        },
-      });
+      };
+      const user = upgradingGuest
+        ? await this.prisma.user.update({
+            where: { id: existingUserByEmail!.id },
+            data: { ...userFields, isIntroGuest: false },
+          })
+        : await this.prisma.user.create({ data: userFields });
 
       console.log('User created successfully:', user);
 

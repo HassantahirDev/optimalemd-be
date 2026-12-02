@@ -30,7 +30,8 @@ export class AuthService {
       where: { primaryEmail: normalizedEmail },
     });
 
-    if (existingUserByEmail) {
+    // An intro-call guest signing up is upgraded in place below (same record).
+    if (existingUserByEmail && !existingUserByEmail.isIntroGuest) {
       throw new ConflictException('User with this primary email already exists');
     }
 
@@ -41,8 +42,8 @@ export class AuthService {
     const emailVerificationToken = crypto.randomBytes(32).toString('hex');
     const emailVerificationTokenExpiry = new Date(Date.now() + 60 * 60 * 1000); // 1 hour
 
-    // Generate patient ID
-    const patientId = await generateNextPatientId(this.prisma);
+    // Generate patient ID (an upgraded intro-call guest keeps the one they have)
+    const patientId = existingUserByEmail?.patientId || (await generateNextPatientId(this.prisma));
 
     // Prepare user data for creation
     const userCreateData: any = {
@@ -50,6 +51,7 @@ export class AuthService {
       primaryEmail: normalizedEmail, // Use normalized email
       password: hashedPassword,
       patientId, // Assign sequential patient ID
+      isIntroGuest: false,
       dateOfBirth: new Date(userData.dateOfBirth),
       dateOfFirstVisitPlanned: userData.dateOfFirstVisitPlanned ? new Date(userData.dateOfFirstVisitPlanned) : null,
       emailVerificationToken,
@@ -59,10 +61,10 @@ export class AuthService {
       phone: userData.primaryPhone,
     };
 
-    // Create user
-    const user = await this.prisma.user.create({
-      data: userCreateData,
-    });
+    // Create user — or upgrade the intro-call guest, keeping their id and history
+    const user = existingUserByEmail
+      ? await this.prisma.user.update({ where: { id: existingUserByEmail.id }, data: userCreateData })
+      : await this.prisma.user.create({ data: userCreateData });
 
     // Generate JWT token
     const payload = { sub: user.id, email: user.primaryEmail };
@@ -351,6 +353,13 @@ export class AuthService {
       throw new UnauthorizedException('Invalid credentials');
     }
 
+    // Booked an intro call but never created an account (no password yet).
+    if (user.isIntroGuest) {
+      throw new UnauthorizedException(
+        "You haven't created your FormaMD account yet. Sign up with this email; your intro call will be kept on your record.",
+      );
+    }
+
     // Check if user is active
     if (!user.isActive) {
       throw new UnauthorizedException('Account is deactivated');
@@ -562,10 +571,12 @@ export class AuthService {
     // Convert email to lowercase for case-insensitive matching
     const normalizedEmail = email.toLowerCase();
 
-    // Check if user exists
-    const user = await this.prisma.user.findUnique({
+    // Check if user exists. An intro-call guest has no account (or password) yet,
+    // so a reset must not quietly turn them into one; they sign up instead.
+    const foundUser = await this.prisma.user.findUnique({
       where: { primaryEmail: normalizedEmail },
     });
+    const user = foundUser?.isIntroGuest ? null : foundUser;
 
     // Check if doctor exists
     const doctor = await this.prisma.doctor.findUnique({

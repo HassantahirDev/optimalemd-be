@@ -77,6 +77,12 @@ model User {
   // Force password change (set true for admin-created patients)
   mustChangePassword Boolean @default(false)
 
+  // Booked a paid intro call with just their details — no password, no account
+  // yet. Signing up later with the same email upgrades THIS record (same id, so
+  // the intro call stays in their history) and clears the flag. Login and
+  // password reset treat a guest as "no account yet".
+  isIntroGuest Boolean @default(false)
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -930,6 +936,10 @@ model Appointment {
   // when the notes are signed (time = sign time rounded to the hour). Hidden from
   // the patient until signed and excluded from appointment stats and slot math.
   isEncounter                     Boolean   @default(false)
+  // 15-minute paid intro call booked from the public site without an account.
+  // Shown with an "Intro call" tag on the doctor side; the doctor is never named
+  // to the guest.
+  isIntroCall                     Boolean   @default(false)
   encounterSourceAppointmentId    String?   // the visit it was started from
   
   createdAt         DateTime @default(now())
@@ -951,6 +961,7 @@ model Appointment {
   rescheduleLogs    AppointmentRescheduleLog[]
 
   @@index([isEncounter])
+  @@index([isIntroCall])
   @@map("appointments")
 }
 

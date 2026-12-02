@@ -8,6 +8,11 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import type { SupplementsService } from '../supplements/supplements.service';
 import { SUPPLEMENT_PI_KIND, SUPPLEMENTS_SERVICE } from '../supplements/supplements.catalog';
+import type { IntroCallsService } from '../intro-calls/intro-calls.service';
+
+// Kept in sync with intro-calls.service.ts (a value import would create a cycle).
+const INTRO_CALL_PI_KIND = 'intro_call';
+const INTRO_CALLS_SERVICE = 'INTRO_CALLS_SERVICE';
 import { AppointmentsService } from '../appointments/appointments.service';
 import { MailerService } from '../mailer/mailer.service';
 import { GoogleCalendarService } from '../google-calendar/google-calendar.service';
@@ -1759,6 +1764,11 @@ export class StripeService {
     return this.moduleRef.get<SupplementsService>(SUPPLEMENTS_SERVICE, { strict: false });
   }
 
+  /** Intro calls, resolved lazily like the supplements store. */
+  private introCalls(): IntroCallsService {
+    return this.moduleRef.get<IntroCallsService>(INTRO_CALLS_SERVICE, { strict: false });
+  }
+
   /**
    * Get subscription status
    */
@@ -2474,6 +2484,10 @@ export class StripeService {
           const pi = event.data.object as Stripe.PaymentIntent;
           if (pi.metadata?.kind === SUPPLEMENT_PI_KIND) {
             await this.supplements().handlePaymentSucceeded(pi);
+          }
+          // Intro calls: same fallback, for a guest who closed the tab after paying.
+          if (pi.metadata?.kind === INTRO_CALL_PI_KIND) {
+            await this.introCalls().handlePaymentSucceeded(pi);
           }
           break;
         }
