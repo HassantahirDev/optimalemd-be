@@ -1048,7 +1048,7 @@ export class NewSignupService {
       const user = upgradingGuest
         ? await this.prisma.user.update({
             where: { id: existingUserByEmail!.id },
-            data: { ...userFields, isIntroGuest: false },
+            data: { ...userFields, isIntroGuest: false, introConvertedAt: new Date() },
           })
         : await this.prisma.user.create({ data: userFields });
 

@@ -70,6 +70,15 @@ export class IntroCallsController {
     return { success: true, data };
   }
 
+  @Get('admin/guests')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({ summary: 'Admin: intro-call guests and conversions (filter: guests | converted | all)' })
+  async adminGuests(@Req() req: any, @Query('filter') filter?: string, @Query('search') search?: string) {
+    const f = filter === 'converted' || filter === 'all' ? filter : 'guests';
+    return { success: true, data: await this.introCalls.listGuestsForAdmin(req.user, f, search) };
+  }
+
   @Post(':id/signup-invite')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth('JWT-auth')

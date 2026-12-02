@@ -63,7 +63,10 @@ export class AuthService {
 
     // Create user — or upgrade the intro-call guest, keeping their id and history
     const user = existingUserByEmail
-      ? await this.prisma.user.update({ where: { id: existingUserByEmail.id }, data: userCreateData })
+      ? await this.prisma.user.update({
+          where: { id: existingUserByEmail.id },
+          data: { ...userCreateData, introConvertedAt: new Date() },
+        })
       : await this.prisma.user.create({ data: userCreateData });
 
     // Generate JWT token

@@ -348,6 +348,106 @@ export class IntroCallsService {
     return rows;
   }
 
+  /**
+   * Admin view: everyone who has paid for an intro call, split into people still
+   * without an account ("guests") and those who later signed up ("converted"),
+   * plus conversion stats.
+   */
+  async listGuestsForAdmin(user: { userType: string }, filter: 'guests' | 'converted' | 'all', search?: string) {
+    if (user?.userType !== 'admin') throw new ForbiddenException();
+    const hadIntroCall = { patientAppointments: { some: { isIntroCall: true, isPaid: true } } };
+    const term = (search || '').trim();
+    const searchWhere = term
+      ? {
+          OR: [
+            { firstName: { contains: term, mode: 'insensitive' as const } },
+            { lastName: { contains: term, mode: 'insensitive' as const } },
+            { primaryEmail: { contains: term, mode: 'insensitive' as const } },
+            { primaryPhone: { contains: term } },
+          ],
+        }
+      : {};
+    const statusWhere =
+      filter === 'guests' ? { isIntroGuest: true } : filter === 'converted' ? { introConvertedAt: { not: null } } : {};
+
+    const [people, everyone, converted, revenue] = await Promise.all([
+      this.prisma.user.findMany({
+        where: { ...hadIntroCall, ...statusWhere, ...searchWhere },
+        select: {
+          id: true,
+          patientId: true,
+          firstName: true,
+          lastName: true,
+          primaryEmail: true,
+          primaryPhone: true,
+          state: true,
+          dateOfBirth: true,
+          isIntroGuest: true,
+          introConvertedAt: true,
+          isSubscribed: true,
+          createdAt: true,
+          patientAppointments: {
+            where: { isIntroCall: true, isPaid: true },
+            orderBy: [{ appointmentDate: 'desc' }, { appointmentTime: 'desc' }],
+            select: {
+              id: true,
+              appointmentDate: true,
+              appointmentTime: true,
+              status: true,
+              visitStatus: true,
+              patientNotes: true,
+              doctor: { select: { firstName: true, lastName: true } },
+            },
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 200,
+      }),
+      this.prisma.user.count({ where: hadIntroCall }),
+      this.prisma.user.count({ where: { ...hadIntroCall, introConvertedAt: { not: null } } }),
+      this.prisma.appointment.aggregate({ where: { isIntroCall: true, isPaid: true }, _sum: { amount: true }, _count: true }),
+    ]);
+
+    const rows = people.map((p) => {
+      const calls = p.patientAppointments.map((a) => ({
+        id: a.id,
+        startsAt: dateTimeToUTC(toISODateString(a.appointmentDate), a.appointmentTime).toISOString(),
+        status: a.status,
+        visitStatus: a.visitStatus,
+        reason: a.patientNotes,
+        // Admin-only view, so the physician's name is fine to show here.
+        doctorName: a.doctor ? `Dr. ${a.doctor.firstName} ${a.doctor.lastName}` : null,
+      }));
+      return {
+        id: p.id,
+        patientId: p.patientId,
+        name: `${p.firstName ?? ''} ${p.lastName ?? ''}`.trim(),
+        email: p.primaryEmail,
+        phone: p.primaryPhone,
+        state: p.state,
+        dateOfBirth: p.dateOfBirth,
+        status: p.isIntroGuest ? 'GUEST' : 'CONVERTED',
+        convertedAt: p.introConvertedAt,
+        isMember: p.isSubscribed,
+        firstBookedAt: p.createdAt,
+        calls,
+        latestCallId: calls[0]?.id ?? null,
+      };
+    });
+
+    return {
+      stats: {
+        totalPeople: everyone,
+        stillGuests: everyone - converted,
+        converted,
+        conversionRate: everyone ? Math.round((converted / everyone) * 1000) / 10 : 0,
+        paidCalls: revenue._count,
+        revenue: Number(revenue._sum.amount ?? 0),
+      },
+      rows,
+    };
+  }
+
   async sendSignupInvite(user: { id: string; userType: string }, appointmentId: string) {
     this.assertStaff(user);
     const appt = await this.prisma.appointment.findUnique({

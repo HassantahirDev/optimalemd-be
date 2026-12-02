@@ -612,6 +612,9 @@ export class AdminService {
       where.isActive = false;
     }
 
+    // Intro-call guests have no account yet; they're listed under "Intro Call Guests".
+    where.isIntroGuest = false;
+
     const [patients, total] = await Promise.all([
       this.prisma.user.findMany({
         where,
@@ -650,6 +653,9 @@ export class AdminService {
       if (patient.welcomeOrders && patient.welcomeOrders.length > 0) {
         responseDto.welcomeOrderPaymentIntentId = patient.welcomeOrders[0].paymentIntentId;
       }
+
+      // Set when this patient started as an intro-call guest and later signed up.
+      (responseDto as any).introConvertedAt = patient.introConvertedAt ?? null;
 
       return responseDto;
     });

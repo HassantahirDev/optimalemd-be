@@ -2,6 +2,7 @@
 
 -- AlterTable
 ALTER TABLE "public"."users" ADD COLUMN "isIntroGuest" BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE "public"."users" ADD COLUMN "introConvertedAt" TIMESTAMP(3);
 
 -- AlterTable
 ALTER TABLE "public"."appointments" ADD COLUMN "isIntroCall" BOOLEAN NOT NULL DEFAULT false;
