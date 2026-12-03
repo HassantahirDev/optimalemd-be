@@ -1,4 +1,6 @@
 import { Injectable, NotFoundException, ConflictException, BadRequestException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import Stripe from 'stripe';
 import { withCalculatedBmi } from '../medical-form/bmi.util';
 import { PrismaService } from '../prisma/prisma.service';
 import { MailerService } from '../mailer/mailer.service';
@@ -9,10 +11,80 @@ import { generateNextPatientId } from '../common/utils/patient-id.utils';
 
 @Injectable()
 export class AdminService {
+  private stripe: Stripe | null;
+
   constructor(
     private prisma: PrismaService,
-    private mailerService: MailerService
-  ) {}
+    private mailerService: MailerService,
+    private configService: ConfigService,
+  ) {
+    const stripeKey = this.configService.get<string>('STRIPE_SECRET_KEY');
+    this.stripe = stripeKey ? new Stripe(stripeKey, { apiVersion: '2025-10-29.clover' as any }) : null;
+  }
+
+  /**
+   * Cancels, immediately and without refund, every still-billing premium (membership)
+   * subscription on this Stripe customer. Used when an admin removes a patient's
+   * membership: otherwise Stripe keeps charging them, and the live subscription makes
+   * the next status check flip them straight back to member.
+   */
+  private async cancelLivePremiumSubscriptions(stripeCustomerId: string): Promise<void> {
+    for (const sub of await this.listLivePremiumSubscriptions(stripeCustomerId)) {
+      await this.stripe!.subscriptions.cancel(sub.id);
+    }
+  }
+
+  /** Still-billing premium (membership) subscriptions on a Stripe customer, newest first. */
+  private async listLivePremiumSubscriptions(stripeCustomerId: string): Promise<Stripe.Subscription[]> {
+    if (!this.stripe) {
+      throw new BadRequestException('Stripe is not configured, so the membership could not be canceled.');
+    }
+    const liveStatuses = ['active', 'trialing', 'past_due', 'unpaid'];
+    const subs = await this.stripe.subscriptions.list({ customer: stripeCustomerId, status: 'all', limit: 100 });
+    return subs.data
+      .filter((s) => s.metadata?.type === 'premium_subscription' && liveStatuses.includes(s.status))
+      .sort((a, b) => b.created - a.created);
+  }
+
+  /**
+   * Cancels the patient's paid membership at the end of the current billing period:
+   * Stripe stops renewing, and the patient stays a member until that date. When the
+   * period ends, Stripe ends the subscription and the status check / webhook turns them
+   * into a non-member automatically.
+   */
+  private async cancelMembershipAtPeriodEnd(patient: { id: string; stripeCustomerId: string | null }) {
+    const [sub, ...others] = patient.stripeCustomerId
+      ? await this.listLivePremiumSubscriptions(patient.stripeCustomerId)
+      : [];
+    if (!sub) {
+      throw new BadRequestException(
+        "This patient has no paid membership in Stripe (it was granted by an admin), so there is no billing date to keep it until. Use 'Cancel & remove now' instead.",
+      );
+    }
+
+    const updated = await this.stripe!.subscriptions.update(sub.id, { cancel_at_period_end: true });
+    // Any stray duplicate memberships would keep billing past that date — end them now.
+    for (const extra of others) {
+      await this.stripe!.subscriptions.cancel(extra.id);
+    }
+
+    const endsAtUnix =
+      updated.cancel_at ??
+      (updated as any).current_period_end ??
+      (updated as any).items?.data?.[0]?.current_period_end ??
+      null;
+
+    return this.prisma.user.update({
+      where: { id: patient.id },
+      data: {
+        isSubscribed: true,
+        subscriptionStatus: 'canceling',
+        stripeSubscriptionId: updated.id,
+        subscriptionCanceledAt: new Date(),
+        subscriptionEndDate: endsAtUnix ? new Date(endsAtUnix * 1000) : null,
+      },
+    });
+  }
 
   /**
    * Normalize phone number: ensure it has country code prefix (+1)
@@ -669,9 +741,19 @@ export class AdminService {
   }
 
   /**
-   * Toggle premium/subscription status for a patient
+   * Toggle premium/subscription status for a patient.
+   *
+   * When removing (isPremium = false), `cancelMode` decides what happens:
+   *  - 'immediate'  (default): cancel the paid Stripe membership now (no refund) and make
+   *                 the patient a non-member right away.
+   *  - 'period_end': stop the renewal; the patient stays a member until the current
+   *                 billing period ends.
    */
-  async togglePremiumStatus(patientId: string, isPremium: boolean): Promise<PatientWithMedicalFormResponseDto> {
+  async togglePremiumStatus(
+    patientId: string,
+    isPremium: boolean,
+    cancelMode: 'immediate' | 'period_end' = 'immediate',
+  ): Promise<PatientWithMedicalFormResponseDto> {
     // Check if patient exists
     const existingPatient = await this.prisma.user.findUnique({
       where: { id: patientId },
@@ -679,6 +761,18 @@ export class AdminService {
 
     if (!existingPatient) {
       throw new NotFoundException('Patient not found');
+    }
+
+    if (!isPremium && cancelMode === 'period_end') {
+      const updated = await this.cancelMembershipAtPeriodEnd(existingPatient);
+      return this.mapToResponseDto(updated);
+    }
+
+    // Removing a membership also ends any paid Stripe membership right away (no refund).
+    // Done BEFORE the DB update: if Stripe fails, the admin sees an error and nothing
+    // changes, instead of a "non-member" who keeps getting charged.
+    if (!isPremium && existingPatient.stripeCustomerId) {
+      await this.cancelLivePremiumSubscriptions(existingPatient.stripeCustomerId);
     }
 
     // Update subscription status. stripeSubscriptionId is ALWAYS cleared here (even when
@@ -697,7 +791,6 @@ export class AdminService {
         subscriptionEndDate: null,
         subscriptionCanceledAt: null,
         stripeSubscriptionId: null,
-        stripeCustomerId: isPremium ? existingPatient.stripeCustomerId : null,
       },
     });
 
@@ -881,6 +974,7 @@ export class AdminService {
       isSubscribed: user.isSubscribed,
       subscriptionStatus: user.subscriptionStatus,
       subscriptionStartDate: user.subscriptionStartDate,
+      subscriptionEndDate: user.subscriptionEndDate,
       adminBookingOverrideEnabled: user.adminBookingOverrideEnabled,
       drivingLicensePath: user.drivingLicensePath,
       photoPath: user.photoPath,
@@ -927,7 +1021,8 @@ export class AdminService {
       this.prisma.appointment.count({ where: { status: 'CANCELLED' } }),
       // Active premium members (subscriptionStatus = 'active' at user level)
       this.prisma.user.count({
-        where: { isActive: true, subscriptionStatus: 'active' },
+        // 'canceling' = cancellation scheduled; still a member until the period ends.
+        where: { isActive: true, subscriptionStatus: { in: ['active', 'canceling'] } },
       }),
       // Active signed-up members (completed a welcome order / paid during sign up)
       this.prisma.user.count({

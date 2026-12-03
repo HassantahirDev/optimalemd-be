@@ -198,7 +198,8 @@ export class InvoicingService {
     }
     if (!email) throw new BadRequestException('A recipient email (or a linked patient) is required');
 
-    let customerId = existingCustomerId;
+    // Re-attach an existing Stripe customer with this email before creating a duplicate.
+    let customerId = await this.resolveCustomerId(existingCustomerId, [email]);
     if (!customerId) {
       const customer = await this.stripe.customers.create({
         email,

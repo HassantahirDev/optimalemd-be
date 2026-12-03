@@ -170,13 +170,18 @@ export class AdminController {
   @ApiResponse({ status: 404, description: 'Patient not found' })
   async togglePremiumStatus(
     @Param('id') patientId: string,
-    @Body() body: { isPremium: boolean }
+    @Body() body: { isPremium: boolean; cancelMode?: 'immediate' | 'period_end' }
   ): Promise<{ success: boolean; message: string; data: PatientWithMedicalFormResponseDto }> {
-    const patient = await this.adminService.togglePremiumStatus(patientId, body.isPremium);
-    
+    const cancelMode = body.cancelMode === 'period_end' ? 'period_end' : 'immediate';
+    const patient = await this.adminService.togglePremiumStatus(patientId, body.isPremium, cancelMode);
+
     return {
       success: true,
-      message: `Patient ${body.isPremium ? 'upgraded to' : 'removed from'} premium successfully`,
+      message: body.isPremium
+        ? 'Patient upgraded to premium successfully'
+        : cancelMode === 'period_end'
+          ? 'Membership will end at the end of the current billing period'
+          : 'Patient removed from premium successfully',
       data: patient
     };
   }
