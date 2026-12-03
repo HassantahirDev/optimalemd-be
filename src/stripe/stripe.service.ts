@@ -118,13 +118,12 @@ export class StripeService {
       // Ensure Stripe customer exists for this patient
       stripeCustomerId = appointment.patient.stripeCustomerId || undefined;
       if (!stripeCustomerId) {
-        const customer = await this.stripe.customers.create({
-          email: appointment.patient.primaryEmail || undefined,
+        stripeCustomerId = await this.findOrCreateStripeCustomer({
+          userId: appointment.patient.id,
+          email: appointment.patient.primaryEmail,
           name: patientName,
-          metadata: { userId: appointment.patient.id, type: 'patient' },
+          metadata: { type: 'patient' },
         });
-        stripeCustomerId = customer.id;
-        await this.prisma.user.update({ where: { id: appointment.patient.id }, data: { stripeCustomerId } });
       }
 
       metadata = {
@@ -158,13 +157,12 @@ export class StripeService {
 
       stripeCustomerId = welcomeOrder.user?.stripeCustomerId || undefined;
       if (!stripeCustomerId && welcomeOrder.user) {
-        const customer = await this.stripe.customers.create({
+        stripeCustomerId = await this.findOrCreateStripeCustomer({
+          userId: welcomeOrder.user.id,
           email: welcomeOrder.email,
           name: patientName,
-          metadata: { userId: welcomeOrder.user.id, type: 'patient' },
+          metadata: { type: 'patient' },
         });
-        stripeCustomerId = customer.id;
-        await this.prisma.user.update({ where: { id: welcomeOrder.user.id }, data: { stripeCustomerId } });
       }
 
       metadata = {
@@ -631,6 +629,62 @@ export class StripeService {
   }
 
   /**
+   * Returns the Stripe customer for a patient, re-attaching an existing Stripe customer
+   * with the same email instead of creating a duplicate. The chosen id is saved on the
+   * user. Only creates a new customer when Stripe has none with that email.
+   *
+   * When several customers share the email, prefer (1) one holding a live premium
+   * subscription, so a re-subscribe can't double-bill; then (2) one tagged with this
+   * user's id; then (3) the newest (Stripe lists newest first).
+   */
+  private async findOrCreateStripeCustomer(params: {
+    userId: string;
+    email?: string | null;
+    name?: string | null;
+    metadata?: Record<string, string>;
+  }): Promise<string> {
+    const email = params.email?.trim();
+
+    if (email) {
+      const { data: existing } = await this.stripe.customers.list({ email, limit: 100 });
+      if (existing.length > 0) {
+        let chosen: Stripe.Customer | undefined;
+        if (existing.length > 1) {
+          const liveStatuses = ['active', 'trialing', 'past_due', 'unpaid'];
+          for (const c of existing) {
+            const premium = await this.findPremiumSubscriptionFromStripe(c.id);
+            if (premium && liveStatuses.includes(premium.status)) {
+              chosen = c;
+              break;
+            }
+          }
+        }
+        chosen =
+          chosen ||
+          existing.find((c) => c.metadata?.userId === params.userId) ||
+          existing[0];
+
+        await this.prisma.user.update({
+          where: { id: params.userId },
+          data: { stripeCustomerId: chosen.id },
+        });
+        return chosen.id;
+      }
+    }
+
+    const customer = await this.stripe.customers.create({
+      email: email || undefined,
+      name: params.name?.trim() || undefined,
+      metadata: { userId: params.userId, ...(params.metadata || {}) },
+    });
+    await this.prisma.user.update({
+      where: { id: params.userId },
+      data: { stripeCustomerId: customer.id },
+    });
+    return customer.id;
+  }
+
+  /**
    * Preview the premium subscription price BEFORE the patient commits — lets the
    * Subscribe modal show "Partner credit applied: -$X" and the true price up front,
    * instead of only finding out what was charged after confirming. Read-only; applies
@@ -680,26 +734,8 @@ export class StripeService {
     // the flag drifts whenever a cancel/create webhook is missed (always on localhost) or a
     // change is made directly in the Stripe dashboard. This stale flag is what previously
     // allowed a patient to subscribe multiple times, orphaning prior subs that kept billing.
-    if (user.stripeCustomerId) {
-      const existingPremium = await this.findPremiumSubscriptionFromStripe(
-        user.stripeCustomerId,
-      );
-      const liveStatuses = ['active', 'trialing', 'past_due', 'unpaid'];
-      if (existingPremium && liveStatuses.includes(existingPremium.status)) {
-        // Self-heal the local DB so the UI reflects reality, then refuse the duplicate.
-        await this.prisma.user.update({
-          where: { id: userId },
-          data: {
-            isSubscribed: true,
-            stripeSubscriptionId: existingPremium.id,
-            subscriptionStatus: existingPremium.status,
-          },
-        });
-        throw new BadRequestException(
-          'You already have an active Performance subscription.',
-        );
-      }
-    } else if (user.isSubscribed) {
+    // Admin-granted premium has no Stripe customer, so the local flag is all there is.
+    if (!user.stripeCustomerId && user.isSubscribed) {
       throw new BadRequestException('User already has an active subscription');
     }
 
@@ -708,23 +744,32 @@ export class StripeService {
       throw new BadRequestException('User email is required for subscription');
     }
 
-    // Create or retrieve Stripe customer
-    let customerId = user.stripeCustomerId;
-    if (!customerId) {
-      const customer = await this.stripe.customers.create({
+    // Re-attach an existing Stripe customer with this email (e.g. after an admin removed
+    // premium) instead of creating a duplicate — and do it BEFORE the guard below, so a
+    // still-live subscription on that customer is caught rather than billed twice.
+    const customerId =
+      user.stripeCustomerId ||
+      (await this.findOrCreateStripeCustomer({
+        userId: user.id,
         email,
-        name: `${user.firstName || ''} ${user.lastName || ''}`.trim(),
-        metadata: {
-          userId: user.id,
-        },
-      });
-      customerId = customer.id;
+        name: `${user.firstName || ''} ${user.lastName || ''}`,
+      }));
 
-      // Update user with Stripe customer ID
+    const existingPremium = await this.findPremiumSubscriptionFromStripe(customerId);
+    const liveStatuses = ['active', 'trialing', 'past_due', 'unpaid'];
+    if (existingPremium && liveStatuses.includes(existingPremium.status)) {
+      // Self-heal the local DB so the UI reflects reality, then refuse the duplicate.
       await this.prisma.user.update({
         where: { id: userId },
-        data: { stripeCustomerId: customerId },
+        data: {
+          isSubscribed: true,
+          stripeSubscriptionId: existingPremium.id,
+          subscriptionStatus: existingPremium.status,
+        },
       });
+      throw new BadRequestException(
+        'You already have an active Performance subscription.',
+      );
     }
 
     // Get or create subscription price
@@ -732,6 +777,22 @@ export class StripeService {
     if (!priceId) {
       throw new Error('STRIPE_SUBSCRIPTION_PRICE_ID is not configured');
     }
+
+    // Part of the idempotency keys below: the newest premium subscription on this customer
+    // that has ENDED. It changes whenever a membership is canceled, so subscribing again
+    // after a cancellation gets a fresh key even inside the same 5-minute window — instead
+    // of Stripe replaying the earlier (now canceled, already paid) subscription and its
+    // PaymentIntent, which made the modal fail with "PaymentIntent already succeeded".
+    // A double-click or retry of the SAME attempt still shares the key, so it stays deduped.
+    const allSubs = await this.stripe.subscriptions.list({ customer: customerId, status: 'all', limit: 100 });
+    const lastEndedPremium = allSubs.data
+      .filter(
+        (s) =>
+          s.metadata?.type === 'premium_subscription' &&
+          ['canceled', 'incomplete_expired'].includes(s.status),
+      )
+      .sort((a, b) => b.created - a.created)[0];
+    const idemScope = `${userId}-${lastEndedPremium?.id ?? 'none'}-${Math.floor(Date.now() / 300_000)}`;
 
     // Any partner platform credit left over after the welcome order (or a partner
     // subscribing directly without ever having one) applies here as a one-time
@@ -758,7 +819,7 @@ export class StripeService {
             // Same 5-minute bucket as the subscription's own idempotency key below —
             // a retried request reuses this exact invoice item instead of stacking a
             // second discount onto whatever invoice comes next for this customer.
-            { idempotencyKey: `credit-item-${userId}-${Math.floor(Date.now() / 300_000)}` },
+            { idempotencyKey: `credit-item-${idemScope}` },
           );
           partnerCreditForSub = { partnerId: credit.partnerId, appliedCents: applyCents };
         }
@@ -779,7 +840,8 @@ export class StripeService {
     // cancellation, say — isn't blocked by Stripe replaying a stale idempotency key
     // from the earlier, now-canceled subscription (idempotency keys live 24h on Stripe's
     // side; a bare per-user key would incorrectly collide with that).
-    const idempotencyKey = `sub-premium-${userId}-${Math.floor(Date.now() / 300_000)}`;
+    // (Also scoped to the last ended subscription — see idemScope above.)
+    const idempotencyKey = `sub-premium-${idemScope}`;
     let subscription: Stripe.Subscription;
     try {
       subscription = await this.stripe.subscriptions.create(
@@ -1260,21 +1322,10 @@ export class StripeService {
       }
 
       // Reuse an existing Stripe customer with this email before creating a new one (dedup).
-      const existing = await this.stripe.customers.list({ email, limit: 1 });
-      if (existing.data.length > 0) {
-        customerId = existing.data[0].id;
-      } else {
-        const customer = await this.stripe.customers.create({
-          email,
-          name: `${user.firstName || ''} ${user.lastName || ''}`.trim(),
-          metadata: { userId: user.id },
-        });
-        customerId = customer.id;
-      }
-
-      await this.prisma.user.update({
-        where: { id: user.id },
-        data: { stripeCustomerId: customerId },
+      customerId = await this.findOrCreateStripeCustomer({
+        userId: user.id,
+        email,
+        name: `${user.firstName || ''} ${user.lastName || ''}`,
       });
     }
 
@@ -1799,9 +1850,15 @@ export class StripeService {
       // what tells us whether the DB was ever pointing at a real Stripe subscription.
       const hadStripeSubscriptionId = !!user.stripeSubscriptionId;
 
-      const livePremium = await this.findPremiumSubscriptionFromStripe(
+      const foundPremium = await this.findPremiumSubscriptionFromStripe(
         user.stripeCustomerId,
       );
+      // Adopt a still-billing subscription always. Adopt an ended one only if the DB was
+      // already linked to a subscription — otherwise an old canceled sub (e.g. ended when
+      // an admin removed premium) would revert a later admin-granted premium.
+      const isLive =
+        !!foundPremium && ['active', 'trialing', 'past_due', 'unpaid'].includes(foundPremium.status);
+      const livePremium = foundPremium && (isLive || hadStripeSubscriptionId) ? foundPremium : null;
       if (livePremium) {
         if (livePremium.id !== user.stripeSubscriptionId) {
           user.stripeSubscriptionId = livePremium.id;
@@ -1914,6 +1971,13 @@ export class StripeService {
         const stripeStatus = stripeSubscription.status;
         const dbStatus = user.subscriptionStatus;
         const isActiveInStripe = stripeStatus === 'active' || stripeStatus === 'trialing';
+        // Stripe reports a subscription scheduled to end as plain 'active'; store it as
+        // 'canceling' so admin and the patient can see it ends (patient cancel or admin
+        // "cancel at period end"), instead of overwriting that back to 'active'.
+        const storedStatus =
+          isActiveInStripe && (stripeSubscription.cancel_at_period_end || stripeSubscription.cancel_at)
+            ? 'canceling'
+            : stripeStatus;
         
         // Check if we need to update database (status mismatch or missing dates)
         // Dates are re-synced whenever Stripe's differ, not only when missing —
@@ -1921,7 +1985,7 @@ export class StripeService {
         const sameTime = (a: Date | null | undefined, b: Date | null) =>
           !!a && !!b && new Date(a).getTime() === b.getTime();
         const needsUpdate =
-          stripeStatus !== dbStatus ||
+          storedStatus !== dbStatus ||
           (isActiveInStripe && !user.isSubscribed) ||
           (!!stripeStartDate && !sameTime(user.subscriptionStartDate, stripeStartDate)) ||
           (!!stripeEndDate && !sameTime(user.subscriptionEndDate, stripeEndDate));
@@ -1938,7 +2002,7 @@ export class StripeService {
           
           // Update database to match Stripe
           const subscriptionData: any = {
-            subscriptionStatus: stripeStatus,
+            subscriptionStatus: storedStatus,
             isSubscribed: isActiveInStripe,
           };
           
@@ -2230,11 +2294,14 @@ export class StripeService {
             end: subscriptionEndDate?.toISOString(),
           });
           
+          // Still active but scheduled to end (patient cancel or admin "cancel at period
+          // end") — keep it as 'canceling' rather than overwriting it with 'active'.
+          const isEnding = isActive && !!(subscription.cancel_at_period_end || subscription.cancel_at);
           const updateData: any = {
-            subscriptionStatus: subscription.status,
+            subscriptionStatus: isEnding ? 'canceling' : subscription.status,
             isSubscribed: isActive,
-            // Clear canceled date if subscription is active again
-            subscriptionCanceledAt: isActive ? null : undefined,
+            // Clear canceled date if subscription is active again (and not ending)
+            subscriptionCanceledAt: isActive && !isEnding ? null : undefined,
           };
           
           // Set dates if they are valid
@@ -2841,19 +2908,11 @@ export class StripeService {
     // Create or retrieve Stripe customer
     let customerId = user.stripeCustomerId;
     if (!customerId) {
-      const customer = await this.stripe.customers.create({
+      // Re-attach an existing Stripe customer with this email before creating one.
+      customerId = await this.findOrCreateStripeCustomer({
+        userId: user.id,
         email,
-        name: `${user.firstName || ''} ${user.lastName || ''}`.trim(),
-        metadata: {
-          userId: user.id,
-        },
-      });
-      customerId = customer.id;
-
-      // Update user with Stripe customer ID
-      await this.prisma.user.update({
-        where: { id: userId },
-        data: { stripeCustomerId: customerId },
+        name: `${user.firstName || ''} ${user.lastName || ''}`,
       });
     } else {
       // Verify customer still exists in Stripe
@@ -2861,21 +2920,11 @@ export class StripeService {
         await this.stripe.customers.retrieve(customerId);
       } catch (error: any) {
         if (error.code === 'resource_missing') {
-          console.log(`⚠️  Customer ${customerId} not found in Stripe. Creating new customer.`);
-          // Customer doesn't exist, create a new one
-          const customer = await this.stripe.customers.create({
+          console.log(`⚠️  Customer ${customerId} not found in Stripe. Re-attaching by email or creating.`);
+          customerId = await this.findOrCreateStripeCustomer({
+            userId: user.id,
             email,
-            name: `${user.firstName || ''} ${user.lastName || ''}`.trim(),
-            metadata: {
-              userId: user.id,
-            },
-          });
-          customerId = customer.id;
-
-          // Update user with new Stripe customer ID
-          await this.prisma.user.update({
-            where: { id: userId },
-            data: { stripeCustomerId: customerId },
+            name: `${user.firstName || ''} ${user.lastName || ''}`,
           });
         } else {
           throw error;
@@ -3038,20 +3087,11 @@ export class StripeService {
     } catch (error: any) {
       // If customer doesn't exist, create a new one and retry
       if (error.code === 'resource_missing' && error.param === 'customer') {
-        console.log(`⚠️  Customer ${customerId} not found in Stripe. Creating new customer and retrying.`);
-        const newCustomer = await this.stripe.customers.create({
+        console.log(`⚠️  Customer ${customerId} not found in Stripe. Re-attaching by email or creating, then retrying.`);
+        customerId = await this.findOrCreateStripeCustomer({
+          userId: user.id,
           email,
-          name: `${user.firstName || ''} ${user.lastName || ''}`.trim(),
-          metadata: {
-            userId: user.id,
-          },
-        });
-        customerId = newCustomer.id;
-
-        // Update user with new Stripe customer ID
-        await this.prisma.user.update({
-          where: { id: userId },
-          data: { stripeCustomerId: customerId },
+          name: `${user.firstName || ''} ${user.lastName || ''}`,
         });
 
         // Retry subscription creation with new customer (distinct idempotency key — the
