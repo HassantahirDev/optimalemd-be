@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException, Inject, forwardRef } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ForbiddenException, Inject, forwardRef } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateMessageDto, MessageResponseDto, GetMessagesDto, MarkAsReadDto, GetConversationsDto } from './dto/message.dto';
 import { MessagesGateway } from './messages.gateway';
@@ -33,6 +33,16 @@ export class MessagesService {
 
     if (!sender) {
       throw new NotFoundException('Sender not found');
+    }
+
+    // Messaging the care team is a membership benefit. Patients without an active
+    // membership can still read their history (and doctors can still message them),
+    // but they cannot send. isSubscribed is kept in sync by the Stripe webhooks and
+    // by /stripe/subscription/status, and is also set for admin-granted premium.
+    if (senderType !== 'doctor' && !sender.isSubscribed) {
+      throw new ForbiddenException(
+        'Messaging your care team is a FormaMD membership benefit. Become a member to send messages.',
+      );
     }
 
     // Verify receiver exists (check appropriate table based on receiverType)
