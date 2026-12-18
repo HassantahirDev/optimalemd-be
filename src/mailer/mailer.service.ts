@@ -129,6 +129,7 @@ export class MailerService implements OnModuleInit {
     subject: string,
     text: string,
     attachments: Array<{ filename: string; path: string; contentType?: string }>,
+    options?: { html?: string; replyTo?: string },
   ): Promise<void> {
     try {
       await this.transporter.sendMail({
@@ -136,6 +137,8 @@ export class MailerService implements OnModuleInit {
         to,
         subject,
         text,
+        ...(options?.html ? { html: options.html } : {}),
+        ...(options?.replyTo ? { replyTo: options.replyTo } : {}),
         attachments,
       });
       const note = this.isNoopTransport ? '(no-op transport)' : '';
