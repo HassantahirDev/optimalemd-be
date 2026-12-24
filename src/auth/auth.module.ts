@@ -15,6 +15,7 @@ import { StripeModule } from '../stripe/stripe.module';
 import { ReferralModule } from '../referral/referral.module';
 import { PaymentsModule } from '../payments/payments.module';
 import { PartnersModule } from '../partners/partners.module';
+import { PromoCodesModule } from '../promo-codes/promo-codes.module';
 
 @Module({
   imports: [
@@ -24,6 +25,7 @@ import { PartnersModule } from '../partners/partners.module';
     ReferralModule,
     PaymentsModule,
     PartnersModule,
+    PromoCodesModule,
     PassportModule,
     ConfigModule,
     JwtModule.registerAsync({

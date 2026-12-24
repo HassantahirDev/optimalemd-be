@@ -6,6 +6,7 @@ import { ReferralService } from '../referral/referral.service';
 import { PaymentLedgerService } from '../payments/payment-ledger.service';
 import { PartnersService } from '../partners/partners.service';
 import { StripeService } from '../stripe/stripe.service';
+import { PromoCodesService } from '../promo-codes/promo-codes.service';
 import * as bcrypt from 'bcrypt';
 import * as crypto from 'crypto';
 import { generateNextPatientId } from '../common/utils/patient-id.utils';
@@ -48,6 +49,7 @@ export class NewSignupService {
     private paymentLedger: PaymentLedgerService,
     private partnersService: PartnersService,
     private stripeService: StripeService,
+    private promoCodes: PromoCodesService,
   ) {}
 
   // Generate unique order number
@@ -187,12 +189,17 @@ export class NewSignupService {
     return (fromEnv || NewSignupService.TEST_COUPON_CODE).toLowerCase();
   }
 
-  /** Applies the test coupon to an unpaid welcome order: total becomes $1. */
+  /**
+   * Applies a coupon to an unpaid welcome order. Either the temporary test
+   * coupon (total becomes $1) or a single-use promo code generated in the admin
+   * dashboard (total becomes $0). A promo code is only linked to the order here;
+   * it is used up in confirmFreeWelcomeOrder, when the $0 order is confirmed.
+   */
   async applyWelcomeCoupon(welcomeOrderId: string, code: string) {
-    const expected = this.testCouponCode();
-    if (!expected || (code || '').trim().toLowerCase() !== expected) {
-      throw new BadRequestException('That coupon code is not valid.');
-    }
+    const testCode = this.testCouponCode();
+    const isTestCoupon = !!testCode && (code || '').trim().toLowerCase() === testCode;
+    // Checked before the order lookup so an unknown code reads the same as before.
+    const promo = isTestCoupon ? null : await this.promoCodes.findUsable(code);
 
     const order = await this.prisma.welcomeOrder.findUnique({ where: { id: welcomeOrderId } });
     if (!order) throw new NotFoundException('Welcome order not found');
@@ -200,21 +207,26 @@ export class NewSignupService {
       throw new BadRequestException('This order has already been paid.');
     }
 
-    // Never raises the price (e.g. an order already fully covered by credit stays $0).
-    const finalAmount = Math.min(Number(order.finalAmount), NewSignupService.TEST_COUPON_PRICE);
+    // Test coupon: never raises the price (an order already fully covered by credit stays $0).
+    const finalAmount = promo ? 0 : Math.min(Number(order.finalAmount), NewSignupService.TEST_COUPON_PRICE);
     const totalAmount = Number(order.totalAmount);
     const updated = await this.prisma.welcomeOrder.update({
       where: { id: welcomeOrderId },
       data: {
         finalAmount,
         discountAmount: Math.round((totalAmount - finalAmount) * 100) / 100,
+        promoCodeId: promo?.id ?? null,
         // The coupon replaces any partner credit reservation, so that credit isn't
-        // spent on an order that now costs $1.
+        // spent on an order the coupon already pays for.
         partnerCreditPartnerId: null,
         partnerCreditAppliedCents: null,
-      } as any,
+      },
     });
-    console.log(`[welcome coupon] applied to ${updated.orderNumber}: $${finalAmount}`);
+    console.log(
+      promo
+        ? `[welcome coupon] promo code ${promo.code} linked to ${updated.orderNumber}: $0`
+        : `[welcome coupon] applied to ${updated.orderNumber}: $${finalAmount}`,
+    );
     return updated;
   }
 
@@ -807,7 +819,40 @@ export class NewSignupService {
     if (order.paymentStatus === PaymentStatus.SUCCEEDED) {
       return this.getWelcomeOrder(welcomeOrderId); // already confirmed, idempotent no-op
     }
+    // Free because of a single-use promo code: use the code up now. If someone
+    // else confirmed with it first, or an admin revoked it, put the price back.
+    if (order.promoCodeId) {
+      const redeemed = await this.promoCodes.redeem(order.promoCodeId, order.id, order.email);
+      if (!redeemed) {
+        await this.prisma.welcomeOrder.update({
+          where: { id: order.id },
+          data: { finalAmount: order.totalAmount, discountAmount: 0, promoCodeId: null },
+        });
+        throw new BadRequestException('That code has already been used. You can pay by card or try another code.');
+      }
+    }
     return this.updatePaymentStatus(welcomeOrderId, `free-${welcomeOrderId}`, PaymentStatus.SUCCEEDED);
+  }
+
+  /**
+   * Payment result reported by the checkout after a card payment. A $0 order
+   * (promo code or full partner credit) never has a card charge: it must go
+   * through confirmFreeWelcomeOrder, which is also where a promo code is used
+   * up. Refusing it here stops anyone marking a promo order paid while skipping
+   * that step, which would leave the code reusable.
+   */
+  async recordCardPayment(welcomeOrderId: string, paymentIntentId: string, status: PaymentStatus) {
+    if (status === PaymentStatus.SUCCEEDED) {
+      const order = await this.prisma.welcomeOrder.findUnique({
+        where: { id: welcomeOrderId },
+        select: { finalAmount: true },
+      });
+      if (!order) throw new NotFoundException('Welcome order not found');
+      if (Number(order.finalAmount) === 0) {
+        throw new BadRequestException('This order has nothing to pay. Confirm it without a card instead.');
+      }
+    }
+    return this.updatePaymentStatus(welcomeOrderId, paymentIntentId, status);
   }
 
   // Update payment status
@@ -846,6 +891,9 @@ export class NewSignupService {
       // No line items for a flat signup fee — the receipt link is what "expand" shows
       // for this row instead. Best-effort; never blocks the write if unavailable.
       const receiptUrl = await this.stripeService.getReceiptUrl(paymentIntentId);
+      const promo = welcomeOrder.promoCodeId
+        ? await this.prisma.promoCode.findUnique({ where: { id: welcomeOrder.promoCodeId }, select: { code: true } })
+        : null;
       await this.paymentLedger.upsertFromStripe({
         stripePaymentIntentId: paymentIntentId,
         userId: welcomeOrder.userId ?? null,
@@ -865,9 +913,11 @@ export class NewSignupService {
         receiptUrl,
         // Naming the intake type explains the amount without anyone having to
         // look up the order to see why it was 150 rather than 65.
-        note: (welcomeOrder as any).isMedicalMarijuana
-          ? `Signup order ${welcomeOrder.orderNumber} — medical marijuana intake`
-          : `Signup order ${welcomeOrder.orderNumber}`,
+        note:
+          ((welcomeOrder as any).isMedicalMarijuana
+            ? `Signup order ${welcomeOrder.orderNumber} — medical marijuana intake`
+            : `Signup order ${welcomeOrder.orderNumber}`) +
+          (promo ? ` — free with promo code ${promo.code}` : ''),
       });
 
       // Actually spend the reserved partner credit now that payment truly succeeded —

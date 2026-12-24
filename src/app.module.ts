@@ -35,6 +35,7 @@ import { EmailCheckerModule } from './email-checker/email-checker.module';
 import { PartnersModule } from './partners/partners.module';
 import { SupplementsModule } from './supplements/supplements.module';
 import { CareersModule } from './careers/careers.module';
+import { PromoCodesModule } from './promo-codes/promo-codes.module';
 
 @Module({
   imports: [
@@ -74,6 +75,7 @@ import { CareersModule } from './careers/careers.module';
     PartnersModule,
     SupplementsModule,
     CareersModule,
+    PromoCodesModule,
   ],
   controllers: [AppController],
   providers: [AppService],
