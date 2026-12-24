@@ -34,6 +34,8 @@ import { PaymentsModule } from './payments/payments.module';
 import { EmailCheckerModule } from './email-checker/email-checker.module';
 import { PartnersModule } from './partners/partners.module';
 import { SupplementsModule } from './supplements/supplements.module';
+import { CareersModule } from './careers/careers.module';
+import { PromoCodesModule } from './promo-codes/promo-codes.module';
 import { IntroCallsModule } from './intro-calls/intro-calls.module';
 
 @Module({
@@ -73,6 +75,8 @@ import { IntroCallsModule } from './intro-calls/intro-calls.module';
     PaymentsModule,
     PartnersModule,
     SupplementsModule,
+    CareersModule,
+    PromoCodesModule,
     IntroCallsModule,
   ],
   controllers: [AppController],

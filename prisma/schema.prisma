@@ -1342,6 +1342,10 @@ model WelcomeOrder {
   partnerCreditAppliedCents Int?     @default(0)
   partnerCreditDeducted     Boolean  @default(false)
 
+  // Single-use promo code applied at checkout (soft link to PromoCode). The
+  // code itself is only used up when this order is confirmed.
+  promoCodeId               String?
+
   // Progress tracking
   currentStep       Int      @default(0) // 0-4 (Gender, Basic Info, Checkout, Password, Details)
   currentSubStep    Int      @default(0) // For internal navigation within steps
@@ -1938,4 +1942,142 @@ model SupplementOrderItem {
 
   @@index([orderId])
   @@map("supplement_order_items")
+}
+
+// ─── Careers ────────────────────────────────────────────────────────────────
+// Public job board at formamd.com/careers. Admins post roles from the admin
+// dashboard (Careers tab); candidates apply on the site with a CV and examples
+// of their work. Uploaded files live on disk under uploads/careers/ and are only
+// served to admins.
+
+enum CareerJobStatus {
+  DRAFT // not visible on the site
+  OPEN // listed and accepting applications
+  CLOSED // page still loads, but applications are switched off
+}
+
+enum CareerEmploymentType {
+  FULL_TIME
+  PART_TIME
+  CONTRACT
+  FREELANCE
+  INTERNSHIP
+}
+
+enum CareerApplicationStatus {
+  NEW
+  REVIEWING
+  SHORTLISTED
+  INTERVIEWING
+  OFFERED
+  HIRED
+  REJECTED
+}
+
+enum CareerFileKind {
+  RESUME
+  WORK_SAMPLE
+}
+
+model CareerJob {
+  id                  String               @id @default(uuid())
+  slug                String               @unique
+  title               String
+  department          String?
+  employmentType      CareerEmploymentType @default(CONTRACT)
+  engagementLabel     String? // shown instead of the type when set, e.g. "One-time project"
+  location            String               @default("Remote")
+  isRemote            Boolean              @default(true)
+  remoteCountries     String[]             @default([]) // Google for Jobs needs at least one for remote roles
+  compensation        String? // free text, e.g. "Project fee, quoted by applicant"
+  summary             String               @db.Text // one or two sentences for the job list and search results
+  descriptionMarkdown String               @db.Text
+  screeningQuestions  String[]             @default([]) // each must be answered on the application form
+  workSamplesRequired Boolean              @default(true) // require examples of practical work to apply
+  status              CareerJobStatus      @default(DRAFT)
+  publishedAt         DateTime?
+  closesAt            DateTime? // applications switch off automatically after this
+  sortOrder           Int                  @default(0)
+  createdAt           DateTime             @default(now())
+  updatedAt           DateTime             @updatedAt
+
+  applications CareerApplication[]
+
+  @@index([status, sortOrder])
+  @@map("career_jobs")
+}
+
+model CareerApplication {
+  id                   String                  @id @default(uuid())
+  jobId                String
+  fullName             String
+  email                String
+  phone                String?
+  location             String?
+  linkedinUrl          String?
+  portfolioUrl         String?
+  healthcareExperience String?                 @db.Text // the candidate's description of their practical work
+  workSampleLinks      String[]                @default([])
+  screeningAnswers     Json                    @default("[]") // [{ question, answer }], question text copied at submit time
+  expectedCompensation String?
+  availability         String?
+  coverNote            String?                 @db.Text
+  source               String? // where they came from (?src= / utm_source), e.g. "linkedin"
+  consentAt            DateTime
+  status               CareerApplicationStatus @default(NEW)
+  statusUpdatedAt      DateTime?
+  rating               Int? // 1 to 5, set by admins
+  adminNotes           String?                 @db.Text
+  viewedAt             DateTime? // first time an admin opened it
+  createdAt            DateTime                @default(now())
+  updatedAt            DateTime                @updatedAt
+
+  job   CareerJob               @relation(fields: [jobId], references: [id], onDelete: Restrict)
+  files CareerApplicationFile[]
+
+  @@index([jobId, createdAt])
+  @@index([status, createdAt])
+  @@index([email])
+  @@map("career_applications")
+}
+
+model CareerApplicationFile {
+  id            String         @id @default(uuid())
+  applicationId String
+  kind          CareerFileKind
+  originalName  String
+  storedName    String // file name on disk, inside uploads/careers/<applicationId>/
+  mimeType      String
+  sizeBytes     Int
+  createdAt     DateTime       @default(now())
+
+  application CareerApplication @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+
+  @@index([applicationId])
+  @@map("career_application_files")
+}
+
+// ─── Promo codes ────────────────────────────────────────────────────────────
+// Single-use codes generated by admins (Admin dashboard → Promo codes) for
+// influencers, trainers and so on. A code makes the signup welcome order free.
+// Typing it at checkout only prices the order at $0 and links it here
+// (WelcomeOrder.promoCodeId); the code is used up when that $0 order is
+// confirmed, so it is redeemed exactly once even if several people try it.
+
+model PromoCode {
+  id                     String    @id @default(uuid())
+  code                   String    @unique // uppercase letters and digits only, e.g. FORMA7K3Q9MXP
+  label                  String? // who it is for, e.g. "Instagram – Jane Doe"
+  batchId                String? // codes generated together share this
+  createdById            String? // admin who generated it (soft link)
+  redeemedAt             DateTime?
+  redeemedEmail          String?
+  redeemedWelcomeOrderId String? // soft link to the welcome order it paid for
+  revokedAt              DateTime?
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
+
+  @@index([batchId])
+  @@index([createdAt])
+  @@map("promo_codes")
 }

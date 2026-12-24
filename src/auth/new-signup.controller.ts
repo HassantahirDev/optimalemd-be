@@ -179,14 +179,15 @@ export class NewSignupController {
     @Param('welcomeOrderId') welcomeOrderId: string,
     @Body() body: { paymentIntentId: string; status: string }
   ) {
-    return this.newSignupService.updatePaymentStatus(
+    return this.newSignupService.recordCardPayment(
       welcomeOrderId, 
       body.paymentIntentId, 
       body.status as any
     );
   }
 
-  // TEMPORARY test coupon ("forma1!") — makes the welcome order $1. Validated server-side.
+  // Coupon box at checkout: the temporary test coupon ("forma1!", order becomes $1) or a
+  // single-use promo code from Admin → Promo codes (order becomes $0). Validated server-side.
   @Post('welcome-order/:welcomeOrderId/coupon')
   @HttpCode(HttpStatus.OK)
   async applyWelcomeCoupon(
