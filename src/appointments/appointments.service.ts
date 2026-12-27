@@ -285,15 +285,18 @@ export class AppointmentsService {
       );
     }
 
-    // Check if the last lab with results is older than 3 months
-    // Sort orders by scheduled date (most recent first) and find the one with results
+    // Check if the last lab with results is older than 3 months.
+    // Lab date = scheduledDate (when the blood was drawn, read from the results);
+    // until that's filled in, fall back to the order date (createdAt).
+    const labDateOf = (order: { scheduledDate: Date | null; createdAt: Date }) =>
+      new Date(order.scheduledDate ?? order.createdAt);
     const ordersWithResults = labOrders
       .filter(order => order.resultsPath !== null && order.resultsPath !== undefined)
-      .sort((a, b) => new Date(b.scheduledDate).getTime() - new Date(a.scheduledDate).getTime());
+      .sort((a, b) => labDateOf(b).getTime() - labDateOf(a).getTime());
     
     if (ordersWithResults.length > 0) {
       const lastLabWithResults = ordersWithResults[0];
-      const lastLabDate = new Date(lastLabWithResults.scheduledDate);
+      const lastLabDate = labDateOf(lastLabWithResults);
       const threeMonthsAgo = new Date();
       threeMonthsAgo.setMonth(threeMonthsAgo.getMonth() - 3);
       

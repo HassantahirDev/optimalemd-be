@@ -12,13 +12,14 @@ export class CreateLabOrderDto {
   @IsNotEmpty()
   testTypeIds: string[];
 
-  @ApiProperty({
-    description: 'Scheduled date and time for the lab appointment',
-    example: '2026-01-25T10:00:00Z',
-  })
+  /**
+   * Ignored: a new order has no lab date. Still accepted so older app versions
+   * that send it keep working.
+   */
+  @ApiPropertyOptional({ description: 'Ignored. The lab date is set from the results.' })
   @IsDateString()
-  @IsNotEmpty()
-  scheduledDate: string;
+  @IsOptional()
+  scheduledDate?: string;
 
   @ApiPropertyOptional({
     description: 'Additional notes for the lab order',
@@ -97,8 +98,11 @@ export class LabOrderDto {
   @ApiPropertyOptional()
   doctorId?: string;
 
-  @ApiProperty()
-  scheduledDate: Date;
+  @ApiPropertyOptional({ description: 'When the lab was drawn. Empty until results are uploaded and the date is read from them (or entered by hand).', nullable: true })
+  scheduledDate: Date | null;
+
+  @ApiProperty({ description: 'When the lab was ordered (createdAt).' })
+  orderDate: Date;
 
   @ApiProperty()
   status: string;

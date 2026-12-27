@@ -14,7 +14,8 @@ import { PrismaService } from '../prisma/prisma.service';
 type LabTrendSourceFile = {
   labOrderId: string;
   resultFileId: string | null;
-  scheduledDate: Date;
+  // Empty until the lab date is read from the results / entered by hand.
+  scheduledDate: Date | null;
   filePath: string;
   fileName: string;
   mimeType: string;
@@ -185,7 +186,8 @@ export class AiService {
         items: { include: { labTestType: true } },
         resultFiles: { orderBy: { createdAt: 'asc' } },
       },
-      orderBy: { scheduledDate: 'asc' },
+      // Orders still waiting for their lab date go after the dated ones, oldest first.
+      orderBy: [{ scheduledDate: { sort: 'asc', nulls: 'last' } }, { createdAt: 'asc' }],
     });
 
     const files: LabTrendSourceFile[] = labOrders.flatMap<LabTrendSourceFile>((order) => {
@@ -376,6 +378,146 @@ export class AiService {
       trendData,
       insertedIntoNote: false,
     };
+  }
+
+  /**
+   * Reads the date the blood was drawn from a lab order's uploaded result
+   * files (the "collected" date on the report). Returns null when the files
+   * don't show one clearly; the caller then asks for it to be entered by hand.
+   * Never writes anything.
+   *
+   * `authorization` is forwarded only when a file has to be fetched from
+   * another backend (see readLabFileAsBase64).
+   */
+  async extractLabCollectionDate(
+    labOrderId: string,
+    authorization?: string,
+  ): Promise<{ date: string | null; source: string | null; fileCount: number }> {
+    const order = await this.prisma.labOrder.findUnique({
+      where: { id: labOrderId },
+      include: { resultFiles: { orderBy: { createdAt: 'asc' } } },
+    });
+    if (!order) throw new BadRequestException('Lab order not found');
+
+    const files: LabTrendSourceFile[] = order.resultFiles.map((file) => ({
+      labOrderId: order.id,
+      resultFileId: file.id,
+      scheduledDate: order.scheduledDate,
+      filePath: file.filePath,
+      fileName: file.fileName,
+      mimeType: file.mimeType || this.getMimeType(file.filePath),
+      fileSize: file.fileSize ?? null,
+      createdAt: file.createdAt,
+      remotePath: `/uploads/lab-result-file/${file.id}`,
+    }));
+    if (files.length === 0 && order.resultsPath) {
+      files.push({
+        labOrderId: order.id,
+        resultFileId: null,
+        scheduledDate: order.scheduledDate,
+        filePath: order.resultsPath,
+        fileName: `legacy-results-${order.id}`,
+        mimeType: this.getMimeType(order.resultsPath),
+        fileSize: null,
+        createdAt: order.updatedAt,
+        remotePath: `/uploads/lab-results/${order.id}`,
+      });
+    }
+    if (files.length === 0) {
+      throw new BadRequestException('This lab order has no result files to read a date from.');
+    }
+
+    const project = this.configService.get<string>('GOOGLE_CLOUD_PROJECT');
+    if (!project) {
+      throw new BadRequestException('GOOGLE_CLOUD_PROJECT is not configured in the backend environment.');
+    }
+    this.ensureVertexCredentials();
+    const client = new GoogleGenAI({ vertexai: true, project, location: this.getLocation() });
+
+    const fileParts = await Promise.all(
+      files.map(async (file) => ({
+        inlineData: { mimeType: file.mimeType, data: await this.readLabFileAsBase64(file, authorization) },
+      })),
+    );
+
+    const prompt = `
+You are reading laboratory result reports for ONE lab order (one blood draw).
+Find the date the specimen was COLLECTED (also printed as "Collected", "Collection Date",
+"Date Collected", "Drawn", "Specimen Date" or "Date of Service").
+If no collection date is printed, use the date the specimen was RECEIVED by the lab.
+Do NOT use the report/printed/finalized date, the patient's date of birth, or any reference dates.
+If the files show no clear collection or received date, answer null. Never guess.
+
+Answer with JSON only:
+{"date": "YYYY-MM-DD" or null, "source": "the exact label you read the date from, e.g. Collected" or null}
+`.trim();
+
+    let raw = '';
+    try {
+      const response = await client.models.generateContent({
+        model: this.configService.get<string>('GEMINI_DATE_MODEL') || 'gemini-2.5-flash',
+        contents: [{ role: 'user', parts: [{ text: prompt }, ...fileParts] }] as any,
+        config: { responseMimeType: 'application/json', temperature: 0, topP: 0.1 },
+      });
+      raw = (response.text || '').trim();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unknown Gemini error';
+      throw new InternalServerErrorException(`Lab date extraction failed. ${message}`);
+    }
+
+    let parsed: { date?: unknown; source?: unknown } = {};
+    try {
+      parsed = JSON.parse(this.extractJsonObject(raw) || raw);
+    } catch {
+      console.warn('[AI lab date] unreadable answer:', raw.slice(0, 200));
+    }
+
+    const date = typeof parsed.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.date.trim())
+      ? parsed.date.trim()
+      : null;
+    // Sanity check: a real calendar date, not in the future, not absurdly old.
+    const valid = (() => {
+      if (!date) return false;
+      const d = new Date(`${date}T12:00:00Z`);
+      if (Number.isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== date) return false;
+      return d.getTime() <= Date.now() + 86_400_000 && d.getUTCFullYear() >= 2000;
+    })();
+
+    return {
+      date: valid ? date : null,
+      source: valid && typeof parsed.source === 'string' ? parsed.source.slice(0, 80) : null,
+      fileCount: files.length,
+    };
+  }
+
+  /**
+   * Reads the draw date from the order's results (extractLabCollectionDate) and
+   * saves it as the order's scheduledDate. With onlyIfEmpty, an order that
+   * already has a date is left alone (used right after a result upload, so a
+   * second file or a date typed by hand isn't overwritten).
+   */
+  async applyLabCollectionDate(
+    labOrderId: string,
+    authorization?: string,
+    { onlyIfEmpty = false }: { onlyIfEmpty?: boolean } = {},
+  ): Promise<{ found: boolean; skipped?: boolean; scheduledDate: Date | null; source: string | null }> {
+    const order = await this.prisma.labOrder.findUnique({
+      where: { id: labOrderId },
+      select: { scheduledDate: true },
+    });
+    if (!order) throw new BadRequestException('Lab order not found');
+    if (onlyIfEmpty && order.scheduledDate) {
+      return { found: true, skipped: true, scheduledDate: order.scheduledDate, source: null };
+    }
+
+    const { date, source } = await this.extractLabCollectionDate(labOrderId, authorization);
+    if (!date) {
+      return { found: false, scheduledDate: order.scheduledDate, source: null };
+    }
+    // Noon UTC, so the calendar day is the same in every US time zone.
+    const scheduledDate = new Date(`${date}T12:00:00Z`);
+    await this.prisma.labOrder.update({ where: { id: labOrderId }, data: { scheduledDate } });
+    return { found: true, scheduledDate, source };
   }
 
   private getLocation(): string {
@@ -627,7 +769,7 @@ Required JSON shape:
       return {
         labOrderId: file.labOrderId,
         resultFileId: file.resultFileId,
-        scheduledDate: file.scheduledDate.toISOString(),
+        scheduledDate: file.scheduledDate ? file.scheduledDate.toISOString() : null,
         fileName: file.fileName,
         mimeType: file.mimeType,
         size: stat?.size ?? file.fileSize,
@@ -795,10 +937,14 @@ Required JSON shape:
   ): LabTrendAnalysisResult | null {
     if (!trendData) return null;
 
-    const fileDates = files.map((file) => ({
-      fileName: file.fileName.trim().toLowerCase(),
-      date: file.scheduledDate.toISOString().split('T')[0],
-    }));
+    // Files whose order has no lab date yet are left out, so the model's own
+    // reading of the date is used for them.
+    const fileDates = files
+      .filter((file) => file.scheduledDate)
+      .map((file) => ({
+        fileName: file.fileName.trim().toLowerCase(),
+        date: (file.scheduledDate as Date).toISOString().split('T')[0],
+      }));
 
     // The lab order's scheduledDate is the authoritative ordering for a
     // patient's labs, so it's preferred over whatever date the model read out
@@ -808,7 +954,7 @@ Required JSON shape:
     //   2. the only source file's date, when there IS just one file — then
     //      every point provably came from it, so it can't be ambiguous
     // Only when neither applies does a point stay undated.
-    const soleFileDate = fileDates.length === 1 ? fileDates[0].date : null;
+    const soleFileDate = files.length === 1 && fileDates.length === 1 ? fileDates[0].date : null;
     const isIsoDate = (value: unknown) => /^\d{4}-\d{2}-\d{2}/.test(String(value ?? '').trim());
 
     return this.normalizeLabTrendAnalysis({

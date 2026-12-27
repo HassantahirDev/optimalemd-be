@@ -12,6 +12,7 @@ import {
   UploadedFile,
   HttpStatus,
   HttpCode,
+  ForbiddenException,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import {
@@ -274,6 +275,30 @@ export class LabOrdersController {
       data: order,
       timestamp: new Date().toISOString(),
       path: `/api/lab-orders/admin/${orderId}/status`,
+    };
+  }
+
+  @Patch('admin/:orderId/scheduled-date')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Set the lab date by hand (Admin)',
+    description: 'The day the blood was drawn ("YYYY-MM-DD"), for when the AI could not read it from the results. null clears it.',
+  })
+  @ApiParam({ name: 'orderId', description: 'Lab order ID' })
+  async setScheduledDateAdmin(
+    @Param('orderId') orderId: string,
+    @Body('scheduledDate') scheduledDate: string | null,
+    @CurrentUser() user: any,
+  ): Promise<BaseApiResponse<LabOrderDto>> {
+    if (user?.userType !== 'admin') throw new ForbiddenException('Admin access required');
+    const order = await this.labOrdersService.setScheduledDate(orderId, scheduledDate || null);
+    return {
+      success: true,
+      statusCode: HttpStatus.OK,
+      message: 'Lab date saved',
+      data: order,
+      timestamp: new Date().toISOString(),
+      path: `/api/lab-orders/admin/${orderId}/scheduled-date`,
     };
   }
 

@@ -19,6 +19,7 @@ import { Request, Response } from 'express';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { ApiTags, ApiOperation, ApiResponse, ApiBearerAuth, ApiConsumes, ApiBody } from '@nestjs/swagger';
 import { UploadsService } from './uploads.service';
+import { AiService } from '../ai/ai.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard, Roles } from '../auth/guards/roles.guard';
 import { CurrentUser } from '../auth/decorators/user.decorator';
@@ -30,7 +31,10 @@ import * as fs from 'fs';
 @UseGuards(JwtAuthGuard)
 @ApiBearerAuth('JWT-auth')
 export class UploadsController {
-  constructor(private readonly uploadsService: UploadsService) {}
+  constructor(
+    private readonly uploadsService: UploadsService,
+    private readonly aiService: AiService,
+  ) {}
 
   /**
    * 🔁 Legacy file fallback. Files uploaded on the OLD (optimalemd) backend live on
@@ -290,13 +294,26 @@ export class UploadsController {
   async uploadLabResults(
     @Param('orderId') orderId: string,
     @UploadedFile() file: any,
+    @Req() req: Request,
   ) {
     const result = await this.uploadsService.uploadLabResults(orderId, file);
+
+    // Read the draw date from the results and save it as the lab date, unless
+    // the order already has one. Never fails the upload: if the AI can't read
+    // a date (or isn't reachable), admin is asked to enter it by hand.
+    let labDate: { found: boolean; scheduledDate: Date | null; source: string | null; error?: string };
+    try {
+      labDate = await this.aiService.applyLabCollectionDate(orderId, req.headers.authorization, { onlyIfEmpty: true });
+    } catch (err: any) {
+      console.warn(`[lab date] extraction failed for order ${orderId}: ${err?.message || err}`);
+      labDate = { found: false, scheduledDate: null, source: null, error: 'AI date extraction failed' };
+    }
+
     return {
       success: true,
       statusCode: HttpStatus.OK,
       message: 'Lab results uploaded successfully',
-      data: result,
+      data: { ...result, labDate },
     };
   }
 

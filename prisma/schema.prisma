@@ -1451,7 +1451,10 @@ model LabOrder {
   doctorId      String?  // Optional - doctor who ordered (if applicable)
   
   // Order details
-  scheduledDate DateTime // Date and time selected by patient
+  // Date the lab was actually drawn. Empty when the lab is ordered (the order
+  // date is createdAt); set from the results when admin uploads them (AI reads
+  // the collection date) or entered by hand. Self-uploads use the test date.
+  scheduledDate DateTime?
   status        String   @default("pending") // pending, scheduled, completed, cancelled, pending_review
   source        String?  // null/clinic = normal clinic-ordered lab; "self_upload" = patient uploaded existing bloodwork
   testDate      DateTime? @db.Date // For self-uploaded labs: the date the bloodwork was actually taken

@@ -179,7 +179,8 @@ export class LabOrdersService {
     const labOrder = await this.prisma.labOrder.create({
       data: {
         patientId: userId,
-        scheduledDate: new Date(createOrderDto.scheduledDate),
+        // No lab date yet: it's set from the results when they're uploaded.
+        // The order date is createdAt.
         status: 'pending',
         notes: createOrderDto.notes || undefined,
         items: {
@@ -316,6 +317,37 @@ export class LabOrdersService {
   }
 
   /**
+   * Sets (or clears, with null) the lab date: the day the blood was drawn,
+   * normally read from the results by AI and entered by hand when it couldn't be.
+   * Accepts "YYYY-MM-DD"; stored at noon UTC so the day is the same in every
+   * US time zone.
+   */
+  async setScheduledDate(orderId: string, date: string | null): Promise<LabOrderDto> {
+    let scheduledDate: Date | null = null;
+    if (date) {
+      const day = String(date).trim().slice(0, 10);
+      const parsed = new Date(`${day}T12:00:00Z`);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== day) {
+        throw new BadRequestException('Enter the lab date as YYYY-MM-DD.');
+      }
+      if (parsed.getTime() > Date.now() + 86_400_000) {
+        throw new BadRequestException('The lab date cannot be in the future.');
+      }
+      scheduledDate = parsed;
+    }
+
+    const order = await this.prisma.labOrder.findUnique({ where: { id: orderId } });
+    if (!order) throw new NotFoundException('Lab order not found');
+
+    const updated = await this.prisma.labOrder.update({
+      where: { id: orderId },
+      data: { scheduledDate },
+      include: { items: { include: { labTestType: true } } },
+    });
+    return this.mapToLabOrderDto(updated);
+  }
+
+  /**
    * Create a lab order for a patient (admin access - bypasses restrictions)
    */
   async createLabOrderAdmin(
@@ -354,7 +386,8 @@ export class LabOrdersService {
     const labOrder = await this.prisma.labOrder.create({
       data: {
         patientId: patientId,
-        scheduledDate: new Date(createOrderDto.scheduledDate),
+        // No lab date yet: it's set from the results when they're uploaded.
+        // The order date is createdAt.
         status: 'pending',
         notes: createOrderDto.notes || undefined,
         items: {
@@ -569,7 +602,8 @@ export class LabOrdersService {
       id: order.id,
       patientId: order.patientId,
       doctorId: order.doctorId || undefined,
-      scheduledDate: order.scheduledDate,
+      scheduledDate: order.scheduledDate ?? null,
+      orderDate: order.createdAt,
       status: order.status,
       source: order.source || undefined,
       testDate: order.testDate || undefined,
@@ -654,8 +688,9 @@ export class LabOrdersService {
    * have nothing to expire, and are usually just new rather than lapsed.
    *
    * "Most recent lab" uses the same rule the patient's own booking screen uses:
-   * the latest CONFIRMED or COMPLETED order by scheduledDate. Pending and
-   * cancelled orders don't count as having been done.
+   * the latest CONFIRMED or COMPLETED order. Its date is scheduledDate (when
+   * the blood was drawn) or, until that's filled in from the results, the order
+   * date (createdAt). Pending and cancelled orders don't count as having been done.
    *
    * Only patients under active care are listed: anyone — member or not — with a
    * real appointment dated within the last SEEN_WITHIN_MONTHS months or booked
@@ -705,9 +740,11 @@ export class LabOrdersService {
         primaryPhone: true,
         labOrders: {
           where: { status: { in: ['confirmed', 'completed'] } },
-          orderBy: { scheduledDate: 'desc' },
-          take: 1,
-          select: { id: true, scheduledDate: true, status: true },
+          // A few recent ones: an order still waiting for its lab date is
+          // dated by createdAt, which can put it before or after the others.
+          orderBy: { createdAt: 'desc' },
+          take: 5,
+          select: { id: true, scheduledDate: true, createdAt: true, status: true },
         },
         // Most recent visit that has already happened (may be older than 6
         // months when the patient only qualifies through an upcoming booking).
@@ -735,10 +772,12 @@ export class LabOrdersService {
 
     const due = patients
       .map((p) => {
-        const last = p.labOrders[0] || null;
+        const lastLabDate = p.labOrders
+          .map((o) => o.scheduledDate ?? o.createdAt)
+          .reduce<Date | null>((latest, d) => (!latest || d > latest ? d : latest), null);
         // Must have had a lab, and it must predate the cutoff. No lab at all
         // means nothing has expired, so they don't belong on this list.
-        if (!last || last.scheduledDate >= cutoff) return null;
+        if (!lastLabDate || lastLabDate >= cutoff) return null;
 
         return {
           patientId: p.id,
@@ -746,10 +785,10 @@ export class LabOrdersService {
           name: [p.firstName, p.lastName].filter(Boolean).join(' ').trim() || 'Unnamed patient',
           email: p.primaryEmail,
           phone: p.primaryPhone,
-          lastLabDate: last.scheduledDate,
+          lastLabDate,
           lastVisitDate: p.patientAppointments[0]?.appointmentDate ?? null,
           nextVisitDate: nextVisits.get(p.id) ?? null,
-          daysSinceLastLab: Math.floor((Date.now() - last.scheduledDate.getTime()) / 86_400_000),
+          daysSinceLastLab: Math.floor((Date.now() - lastLabDate.getTime()) / 86_400_000),
         };
       })
       .filter(Boolean) as Array<{ daysSinceLastLab: number }>;
