@@ -724,13 +724,14 @@ export class AuthService {
       });
     }
 
-    // Send welcome back email
+    // Confirm the password change (the "account verified" welcome email is
+    // only for email verification).
     try {
       const firstName = (account as any).firstName;
-      await this.mailerService.sendWelcomeEmail(email, firstName);
+      await this.mailerService.sendPasswordChangedEmail(email, firstName);
     } catch (error) {
-      console.error('Failed to send welcome email:', error);
-      // Don't fail the password reset if welcome email fails
+      console.error('Failed to send password changed email:', error);
+      // Don't fail the password reset if the email fails
     }
 
     return {

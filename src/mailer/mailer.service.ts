@@ -874,6 +874,166 @@ export class MailerService implements OnModuleInit {
     }
   }
 
+  /** Sent after a successful forgot-password reset (not the "account verified" welcome). */
+  async sendPasswordChangedEmail(to: string, name: string): Promise<void> {
+    const html = `
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <style>
+          body {
+            font-family: Arial, sans-serif;
+            line-height: 1.6;
+            margin: 0;
+            padding: 20px;
+            background-color: #f4f4f4;
+            color: #333333;
+          }
+          .container {
+            max-width: 600px;
+            margin: 0 auto;
+            background-color: #ffffff;
+            border-radius: 8px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+            overflow: hidden;
+          }
+          .header {
+            background-color: #000000;
+            padding: 25px;
+            text-align: center;
+          }
+          .logo-container {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 15px;
+            margin: 0 auto;
+            width: fit-content;
+          }
+          .logo-img {
+            width: 40px;
+            height: 40px;
+            object-fit: contain;
+          }
+          .logo {
+            color: #ffffff;
+            font-size: 24px;
+            font-weight: bold;
+            text-transform: uppercase;
+            margin: 0;
+          }
+          .content {
+            padding: 30px;
+            text-align: center;
+          }
+          .title {
+            color: #333333;
+            font-size: 24px;
+            font-weight: bold;
+            margin-bottom: 20px;
+          }
+          .description {
+            color: #666666;
+            font-size: 16px;
+            margin-bottom: 25px;
+            line-height: 1.6;
+          }
+          .welcome-message {
+            background-color: #f8f9fa;
+            padding: 25px;
+            border-radius: 5px;
+            margin: 25px 0;
+            border-left: 4px solid #000000;
+            color: #333333;
+            font-size: 16px;
+          }
+          .welcome-icon {
+            font-size: 32px;
+            margin-bottom: 15px;
+            display: block;
+          }
+          .footer {
+            background-color: #f8f9fa;
+            text-align: center;
+            padding: 20px;
+            color: #666666;
+            font-size: 14px;
+            border-top: 1px solid #e9ecef;
+          }
+          .cta-section {
+            background-color: #f8f9fa;
+            padding: 20px;
+            border-radius: 5px;
+            margin: 25px 0;
+            border: 1px solid #e9ecef;
+            color: #666666;
+            font-size: 16px;
+          }
+          .cta-button {
+            display: inline-block;
+            background-color: #000000;
+            color: #ffffff !important;
+            padding: 12px 25px;
+            text-decoration: none;
+            border-radius: 5px;
+            font-weight: bold;
+            font-size: 16px;
+            margin-top: 15px;
+          }
+        </style>
+      </head>
+      <body>
+        <div class="container">
+          <div class="header">
+            <div class="logo-container">
+              <img src="https://formamd.com/logo.png" alt="FormaMD Logo" class="logo-img" />
+              <div class="logo">FormaMD</div>
+            </div>
+          </div>
+          <div class="content">
+            <h2 class="title">Password changed</h2>
+            <p class="description">Hi ${name},</p>
+            <p class="description">Your FormaMD password was changed successfully.</p>
+            
+            <div class="welcome-message">
+              <span class="welcome-icon">🔒</span>
+              <p style="margin: 0 0 10px 0; color: #000000; font-weight: bold; font-size: 18px;">Your password has been updated</p>
+              <p style="margin: 0;">If you didn't make this change, please reset your password again right away and contact our support team.</p>
+            </div>
+            
+            <div class="cta-section">
+              <p style="margin: 0 0 10px 0;"><strong>Sign in with your new password</strong></p>
+              
+              <a href="${this.configService.get<string>('frontend.url')}/login" class="cta-button">Login Now</a>
+            </div>
+            
+            <p class="description">Thank you for choosing FormaMD!</p>
+          </div>
+          <div class="footer">
+            <p>This is an automated email, please do not reply.</p>
+            <p>&copy; ${new Date().getFullYear()} FormaMD</p>
+          </div>
+        </div>
+      </body>
+      </html>
+    `;
+
+    try {
+      await this.transporter.sendMail({
+        from: `"FormaMD" <${this.configService.get<string>('SMTP_FROM')}>`,
+        to,
+        subject: 'Your FormaMD password was changed',
+        html,
+      });
+      console.log(`Password changed email sent successfully to ${to}`);
+    } catch (error) {
+      console.error('Failed to send password changed email:', error);
+      throw error;
+    }
+  }
+
   async sendAppointmentConfirmationEmail(
     patientEmail: string, 
     patientName: string, 

@@ -685,6 +685,9 @@ export class LabOrdersService {
     const patients = await this.prisma.user.findMany({
       where: {
         isActive: true,
+        // Members only — same rule as the admin "Active premium members" stat
+        // ('canceling' = still a member until the period ends).
+        subscriptionStatus: { in: ['active', 'canceling'] },
         patientAppointments: { some: recentOrUpcoming },
         ...(search
           ? {
