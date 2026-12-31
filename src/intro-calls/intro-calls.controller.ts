@@ -39,6 +39,10 @@ export class IntroCallsController {
 
   // Public ────────────────────────────────────────────
 
+  // INTRO CALLS PAUSED: public access disabled; restore by uncommenting.
+  // These three routes need no login, so they are commented out to keep the
+  // public from booking/paying. Doctor/admin routes below stay live.
+  /*
   @Get('slots')
   @ApiOperation({ summary: 'Open intro-call times (no physician details)' })
   async slots() {
@@ -58,6 +62,7 @@ export class IntroCallsController {
   async confirm(@Body() dto: ConfirmIntroCallDto) {
     return { success: true, data: await this.introCalls.confirmBooking(dto.paymentIntentId) };
   }
+  */
 
   // Doctor / admin ─────────────────────────────────────
 
