@@ -3339,6 +3339,9 @@ export class StripeService {
         : [];
       plan = {
         subscriptionId: sub.id,
+        // 'active' = paid up; 'past_due' = last invoice failed. The doctor's
+        // modal pre-selects the plan's medications only when it's 'active'.
+        status: sub.status,
         nextRenewal: periodEnd ? new Date(periodEnd * 1000) : null,
         cancelling: !!(sub.cancel_at_period_end || (sub as any).cancel_at),
         currentMonthly: items.reduce((s, x) => s + x.cents, 0) / 100,
