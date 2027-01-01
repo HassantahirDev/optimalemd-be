@@ -10,6 +10,7 @@ import { PromoCodesService } from '../promo-codes/promo-codes.service';
 import * as bcrypt from 'bcrypt';
 import * as crypto from 'crypto';
 import { generateNextPatientId } from '../common/utils/patient-id.utils';
+import { assertPlausibleMeasurements, calculateBmi } from '../medical-form/bmi.util';
 
 /**
  * Resuming a PAID but abandoned signup.
@@ -1329,6 +1330,11 @@ export class NewSignupService {
         throw new NotFoundException('User not found');
       }
 
+      // Work BMI out here from height/weight (same rule as every other save)
+      // instead of trusting the number the browser sent.
+      assertPlausibleMeasurements(bmiData.height, bmiData.weight);
+      const serverBmi = calculateBmi(bmiData.height, bmiData.weight);
+
       // Check if medical form already exists for this user
       let medicalForm = await this.prisma.medicalForm.findFirst({
         where: { 
@@ -1345,7 +1351,7 @@ export class NewSignupService {
             height: bmiData.height,
             weight: bmiData.weight,
             waist: bmiData.waist,
-            bmi: bmiData.bmi,
+            bmi: serverBmi,
           }
         });
         console.log('Updated existing medical form with BMI data:', medicalForm);
@@ -1357,7 +1363,7 @@ export class NewSignupService {
             height: bmiData.height,
             weight: bmiData.weight,
             waist: bmiData.waist,
-            bmi: bmiData.bmi,
+            bmi: serverBmi,
             // Set labSchedulingNeeded to true by default
             labSchedulingNeeded: true,
             // Set some default values for legacy fields

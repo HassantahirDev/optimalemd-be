@@ -1,3 +1,5 @@
+import { BadRequestException } from '@nestjs/common';
+
 /**
  * One BMI calculation for every place that saves or reads height/weight.
  * Heights and weights are free text ("5'10\"", "5 ft 10 in", "70in", "178cm",
@@ -57,9 +59,35 @@ export function calculateBmi(height?: string | null, weight?: string | null): st
 }
 
 /**
+ * Server-side guard matching the frontend's "impossible" level: refuses only
+ * height/weight pairs no living adult can have (usually a unit mix-up, e.g. 178
+ * read as inches). Unusual-but-possible values are accepted — the forms ask the
+ * patient to confirm those — and text the parser can't read is left alone.
+ */
+export function assertPlausibleMeasurements(height?: string | null, weight?: string | null): void {
+  const inches = parseHeightToInches(height);
+  const lbs = parseWeightToLbs(weight);
+  if (!inches || !lbs) return;
+  const bmi = (lbs / (inches * inches)) * 703;
+  const problems: string[] = [];
+  if (inches < 24 || inches > 108) problems.push(`height "${height}"`);
+  if (lbs < 20 || lbs > 1500) problems.push(`weight "${weight}"`);
+  if (!problems.length && (!Number.isFinite(bmi) || bmi < 8 || bmi > 120)) {
+    problems.push(`height "${height}" with weight "${weight}" (BMI ${bmi.toFixed(1)})`);
+  }
+  if (problems.length) {
+    throw new BadRequestException(
+      `Please check your measurements: ${problems.join(' and ')} can't be right. ` +
+        `Enter height like 5'10" or 178 cm, and weight like 165 lbs or 75 kg.`,
+    );
+  }
+}
+
+/**
  * For a write: when height or weight is being saved, set `bmi` from the values
  * the form will end up with (the incoming ones, else what's already stored).
  * A height/weight the parser can't read leaves the BMI blank instead of stale.
+ * Throws BadRequestException for impossible values (see assertPlausibleMeasurements).
  */
 export function withCalculatedBmi<T extends Record<string, any>>(
   data: T,
@@ -68,5 +96,6 @@ export function withCalculatedBmi<T extends Record<string, any>>(
   if (!data || (!('height' in data) && !('weight' in data))) return data;
   const height = 'height' in data ? data.height : existing?.height;
   const weight = 'weight' in data ? data.weight : existing?.weight;
+  assertPlausibleMeasurements(height, weight);
   return { ...data, bmi: calculateBmi(height, weight) };
 }

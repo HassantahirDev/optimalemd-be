@@ -1,5 +1,5 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
-import { calculateBmi } from '../medical-form/bmi.util';
+import { assertPlausibleMeasurements, calculateBmi } from '../medical-form/bmi.util';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateIntakeFormDto } from './dto/create-intake-form.dto';
 import { MedicalFormService } from '../medical-form/medical-form.service';
@@ -65,6 +65,8 @@ export class IntakeService {
     if (!screen2Data.height || !screen2Data.weight || !screen2Data.waist) {
       throw new Error('Height, weight, and waist are all required to complete Screen 2');
     }
+
+    assertPlausibleMeasurements(screen2Data.height, screen2Data.weight);
 
     // Create a medical form with Screen 2 data (height, weight, waist)
     // This will be the initial medical form that gets updated later with the full intake
