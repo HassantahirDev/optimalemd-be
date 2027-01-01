@@ -108,6 +108,7 @@ export class AppointmentRemindersService {
         appointmentDate: true,
         appointmentTime: true,
         googleMeetLink: true,
+        isIntroCall: true,
         patient: {
           select: { id: true, firstName: true, lastName: true, primaryEmail: true, email: true },
         },
@@ -149,9 +150,12 @@ export class AppointmentRemindersService {
     try {
       const patientName =
         `${appt.patient.firstName || ''} ${appt.patient.lastName || ''}`.trim() || 'there';
-      const doctorName = appt.doctor
-        ? `Dr. ${appt.doctor.firstName} ${appt.doctor.lastName}`
-        : 'your provider';
+      // Intro-call guests are never told which physician they will see.
+      const doctorName = appt.isIntroCall
+        ? 'a FormaMD physician'
+        : appt.doctor
+          ? `Dr. ${appt.doctor.firstName} ${appt.doctor.lastName}`
+          : 'your provider';
 
       // The video link for THIS appointment. When it is missing the email simply
       // omits the button rather than linking somewhere that isn't the meeting.

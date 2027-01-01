@@ -36,6 +36,7 @@ import { PartnersModule } from './partners/partners.module';
 import { SupplementsModule } from './supplements/supplements.module';
 import { CareersModule } from './careers/careers.module';
 import { PromoCodesModule } from './promo-codes/promo-codes.module';
+import { IntroCallsModule } from './intro-calls/intro-calls.module';
 
 @Module({
   imports: [
@@ -76,6 +77,7 @@ import { PromoCodesModule } from './promo-codes/promo-codes.module';
     SupplementsModule,
     CareersModule,
     PromoCodesModule,
+    IntroCallsModule,
   ],
   controllers: [AppController],
   providers: [AppService],

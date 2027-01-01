@@ -191,7 +191,7 @@ export class StripeController {
   @ApiResponse({ status: 404, description: 'Appointment not found' })
   async getMedicationInvoice(@Param('appointmentId') appointmentId: string, @Request() req) {
     const userId = req.user.id;
-    const invoice = await this.stripeService.calculateMedicationInvoice(appointmentId, userId);
+    const invoice = await this.stripeService.getMedicationInvoiceForPatient(appointmentId, userId);
     return {
       success: true,
       data: invoice,
@@ -232,6 +232,45 @@ export class StripeController {
   async getLatestMedicationPayment(@Param('patientId') patientId: string, @Request() req) {
     assertStaff(req);
     return { success: true, data: await this.stripeService.getLatestMedicationPaymentForPatient(patientId) };
+  }
+
+  @Get('medications/prescribe-context/:appointmentId')
+  @ApiOperation({ summary: "Staff: the visit's patient's membership, saved card and current monthly medication plan" })
+  async getPrescribeContext(@Param('appointmentId') appointmentId: string, @Request() req) {
+    assertStaff(req);
+    return { success: true, data: await this.stripeService.getPrescribeContextForAppointment(appointmentId) };
+  }
+
+  @Post('medications/apply/:appointmentId')
+  @ApiOperation({ summary: 'Staff: bill a just-submitted follow-up prescription to the patient\'s monthly plan' })
+  async applyMedications(
+    @Param('appointmentId') appointmentId: string,
+    @Body() body: { onChargeFailure?: 'send_invoice' | 'next_invoice' },
+    @Request() req,
+  ) {
+    assertStaff(req);
+    const choice = body?.onChargeFailure;
+    const onChargeFailure = choice === 'send_invoice' || choice === 'next_invoice' ? choice : undefined;
+    return { success: true, data: await this.stripeService.applyMedicationsAtSubmit(appointmentId, onChargeFailure) };
+  }
+
+  @Post('medications/membership-reminder/:appointmentId')
+  @ApiOperation({ summary: 'Staff: email the patient to renew their Performance membership' })
+  async sendMembershipReminder(@Param('appointmentId') appointmentId: string, @Request() req) {
+    assertStaff(req);
+    return { success: true, data: await this.stripeService.sendMembershipReminder(appointmentId) };
+  }
+
+  @Get('medications/pending')
+  @ApiOperation({ summary: 'Patient: medication payments that need action (declined charge, unpaid invoice)' })
+  async getPendingMedicationPayments(@Request() req) {
+    return { success: true, data: await this.stripeService.getPendingMedicationPayments(req.user.id) };
+  }
+
+  @Post('medications/pending/:invoiceId/paid')
+  @ApiOperation({ summary: 'Patient: record that a pending medication invoice was paid on the page' })
+  async confirmPendingMedicationPayment(@Param('invoiceId') invoiceId: string, @Request() req) {
+    return { success: true, data: await this.stripeService.confirmPendingMedicationPayment(req.user.id, invoiceId) };
   }
 
   @Post('medications/payment-reminder/:appointmentId')

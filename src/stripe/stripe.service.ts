@@ -1,11 +1,18 @@
 import { Injectable, BadRequestException, NotFoundException, ForbiddenException } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
+import { Cron } from '@nestjs/schedule';
 import { ConfigService } from '@nestjs/config';
 import Stripe from 'stripe';
+import { createHash } from 'crypto';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import type { SupplementsService } from '../supplements/supplements.service';
 import { SUPPLEMENT_PI_KIND, SUPPLEMENTS_SERVICE } from '../supplements/supplements.catalog';
+import type { IntroCallsService } from '../intro-calls/intro-calls.service';
+
+// Kept in sync with intro-calls.service.ts (a value import would create a cycle).
+const INTRO_CALL_PI_KIND = 'intro_call';
+const INTRO_CALLS_SERVICE = 'INTRO_CALLS_SERVICE';
 import { AppointmentsService } from '../appointments/appointments.service';
 import { MailerService } from '../mailer/mailer.service';
 import { GoogleCalendarService } from '../google-calendar/google-calendar.service';
@@ -1483,13 +1490,7 @@ export class StripeService {
                 amount: monthlyAmount,
               });
 
-              await this.mailerService.sendSubscriptionConfirmationEmail(
-                userForEmail.primaryEmail,
-                userName,
-                subscriptionStartDate,
-                subscriptionEndDate,
-                monthlyAmount
-              );
+              // No email: a membership payment confirmation is a "paid" email (only the first-time welcome is sent).
               console.log(`✅ [REACTIVATION] Subscription reactivation email sent successfully to ${userForEmail.primaryEmail}`);
             } else {
               console.warn(`⚠️ [REACTIVATION] Email not sent - missing required data:`, {
@@ -1639,13 +1640,7 @@ export class StripeService {
                 amount: monthlyAmount,
               });
 
-              await this.mailerService.sendSubscriptionConfirmationEmail(
-                userForEmail.primaryEmail,
-                userName,
-                subscriptionStartDate,
-                subscriptionEndDate,
-                monthlyAmount
-              );
+              // No email: a membership payment confirmation is a "paid" email (only the first-time welcome is sent).
               console.log(`✅ [EARLY RENEWAL] Subscription renewal email sent successfully to ${userForEmail.primaryEmail}`);
             } else {
               console.warn(`⚠️ [EARLY RENEWAL] Email not sent - missing required data:`, {
@@ -1818,6 +1813,11 @@ export class StripeService {
   /** Supplements store, resolved lazily (it depends on this service, not the reverse). */
   private supplements(): SupplementsService {
     return this.moduleRef.get<SupplementsService>(SUPPLEMENTS_SERVICE, { strict: false });
+  }
+
+  /** Intro calls, resolved lazily like the supplements store. */
+  private introCalls(): IntroCallsService {
+    return this.moduleRef.get<IntroCallsService>(INTRO_CALLS_SERVICE, { strict: false });
   }
 
   /**
@@ -2415,6 +2415,9 @@ export class StripeService {
           // payments are recorded by their own checkout flows, so only cycles here.
           if (invoice.billing_reason === 'subscription_cycle') {
             await this.recordSubscriptionRenewalInLedger(invoice, sub, userId);
+            if (sub.metadata?.type === 'medication_subscription') {
+              await this.voidPendingMedicationCharges(sub.id, invoice, true);
+            }
           }
 
           // P0: only premium-membership invoices update the user's premium fields. A medication
@@ -2514,6 +2517,10 @@ export class StripeService {
           }
           if (!(await this.webhookUserExists(userId, event))) break;
 
+          if (sub.metadata?.type === 'medication_subscription' && invoice.billing_reason === 'subscription_cycle') {
+            await this.voidPendingMedicationCharges(sub.id, invoice, false);
+          }
+
           // P0: only premium-membership invoices update the user's premium fields.
           if (sub.metadata?.type !== 'premium_subscription') {
             console.log(`ℹ️  Skipping non-premium invoice.payment_failed (type=${sub.metadata?.type})`);
@@ -2544,6 +2551,10 @@ export class StripeService {
           const pi = event.data.object as Stripe.PaymentIntent;
           if (pi.metadata?.kind === SUPPLEMENT_PI_KIND) {
             await this.supplements().handlePaymentSucceeded(pi);
+          }
+          // Intro calls: same fallback, for a guest who closed the tab after paying.
+          if (pi.metadata?.kind === INTRO_CALL_PI_KIND) {
+            await this.introCalls().handlePaymentSucceeded(pi);
           }
           break;
         }
@@ -2684,6 +2695,9 @@ export class StripeService {
       standardPrice: number;
       membershipPrice: number | null;
       priceOverride: number | null;
+      billingStart: 'now' | 'next_invoice';
+      startsOn: string | null;
+      planLink: MedicationPlanLink | null;
     }> = [];
 
     Object.entries(medicationsData).forEach(([category, meds]: [string, any]) => {
@@ -2722,6 +2736,11 @@ export class StripeService {
               standardPrice,
               membershipPrice,
               priceOverride,
+              // Doctor's choice for a medication added to a live subscription:
+              // charge the full month now, or start it on the next invoice.
+              billingStart: med.billingStart === 'next_invoice' ? 'next_invoice' : 'now',
+              startsOn: typeof med.startsOn === 'string' ? med.startsOn : null,
+              planLink: parsePlanLink(med.planLink),
             });
           }
         }
@@ -2752,6 +2771,9 @@ export class StripeService {
       price: number;
       discount: number;
       priceOverride: number | null;
+      billingStart: 'now' | 'next_invoice';
+      startsOn: string | null;
+      planLink: MedicationPlanLink | null;
     }> = [];
 
     let subtotal = 0;
@@ -2788,6 +2810,9 @@ export class StripeService {
         standardPrice: tempItem.standardPrice,
         membershipPrice: tempItem.membershipPrice,
         priceOverride: tempItem.priceOverride,
+        billingStart: tempItem.billingStart,
+        startsOn: tempItem.startsOn,
+        planLink: tempItem.planLink,
               price,
               discount,
             });
@@ -2823,6 +2848,24 @@ export class StripeService {
       premiumMonthly,
       grandTotal: subtotal + premiumMonthly,
     };
+  }
+
+  /**
+   * The patient's invoice page: the invoice plus, while unpaid, what paying it
+   * does to their existing plan (see planMedicationChange). The plan is left
+   * out rather than failing the page if Stripe can't be read.
+   */
+  async getMedicationInvoiceForPatient(appointmentId: string, userId: string) {
+    const invoice: any = await this.calculateMedicationInvoice(appointmentId, userId);
+    if (!invoice.isPaid && invoice.items?.length) {
+      try {
+        invoice.change = await this.planMedicationChange(appointmentId, userId, invoice);
+      } catch (e: any) {
+        console.error(`Could not plan medication change for ${appointmentId}: ${e.message}`);
+        invoice.change = null;
+      }
+    }
+    return invoice;
   }
 
   /** Monthly premium membership price, in dollars, straight from Stripe. */
@@ -2862,6 +2905,1108 @@ export class StripeService {
     } catch (e: any) {
       console.error('findActiveMedicationSubscriptionFromStripe error:', e.message);
       return null;
+    }
+  }
+
+  /**
+   * The patient's live medication subscription, whichever visit started it.
+   * Follow-up visits update this one instead of starting another (which is what
+   * double-billed patients). Live = active, trialing or past_due; a cancellation
+   * scheduled for period end is still active. If an older double-billing left
+   * several, the newest is used. Throws on Stripe errors: guessing "none" here
+   * would start a second subscription.
+   */
+  private async findLiveMedicationSubscriptionForCustomer(customerId: string): Promise<Stripe.Subscription | null> {
+    if (!customerId) return null;
+    const subs = await this.stripe.subscriptions.list({ customer: customerId, status: 'all', limit: 100 });
+    const live = subs.data
+      .filter(
+        (s) =>
+          s.metadata?.type === 'medication_subscription' && ['active', 'trialing', 'past_due'].includes(s.status),
+      )
+      .sort((a, b) => b.created - a.created);
+    if (!live.length) return null;
+    if (live.length > 1) {
+      console.warn(
+        `⚠️  Customer ${customerId} has ${live.length} live medication subscriptions; using the newest (${live[0].id})`,
+      );
+    }
+    return this.stripe.subscriptions.retrieve(live[0].id, { expand: ['items.data.price.product'] });
+  }
+
+  /**
+   * What paying this visit's prescription would do to the patient's billing.
+   * Nothing is guessed: the doctor said, per medication, which line of the
+   * patient's current subscription it continues or replaces, or that it is new
+   * (see NewMedicationModal, saved as planLink).
+   *  - new: no live medication subscription, so checkout starts one (unchanged flow).
+   *  - unchanged: every line continues at the same price; nothing to pay or confirm.
+   *  - update: the live subscription changes. Per line:
+   *      continue  the doctor's "same medication", same price
+   *      change    "same medication" at a new price, or "replaces" (dose change /
+   *                switch) — the new dose shows now, the new price bills from the
+   *                next invoice, $0 today, no refund
+   *      add       "new" — the doctor chose the full monthly price today (ships
+   *                now) or starting on the next invoice ($0 today, ships then)
+   *      stop      on the subscription but nothing continues or replaces it —
+   *                removed after the next invoice, no refund
+   *  - review: the prescription can't be applied as the doctor saw it — it has
+   *    no answers (prescribed before this flow, or before the plan existed), or
+   *    a line it continues/replaces is no longer on the subscription. Nothing is
+   *    charged; the doctor re-opens the prescription.
+   * Nothing is prorated. $0 lines are never on a subscription, so they don't take part.
+   */
+  async planMedicationChange(
+    appointmentId: string,
+    patientId: string,
+    invoice?: any,
+    customerId?: string | null,
+  ): Promise<MedicationChangePlan> {
+    const inv = invoice ?? (await this.calculateMedicationInvoice(appointmentId, patientId));
+    if (customerId === undefined) {
+      const user = await this.prisma.user.findUnique({ where: { id: patientId }, select: { stripeCustomerId: true } });
+      customerId = user?.stripeCustomerId ?? null;
+    }
+
+    const prescribed = (inv.items || [])
+      .map((it: any) => ({
+        line: {
+          action: 'add' as const,
+          medicationId: it.medicationId ?? null,
+          name: it.name,
+          detail: [it.strength, it.dose].filter(Boolean).join(' ') || null,
+          dosageSnapshot: [it.strength, it.dose, it.frequency, it.route].filter(Boolean).join(' ') || null,
+          fromCents: null,
+          toCents: Math.round(Number(it.price) * 100),
+          itemId: null,
+          billingStart: it.billingStart === 'next_invoice' ? ('next_invoice' as const) : ('now' as const),
+          replacesName: null,
+        } as MedicationPlanLine,
+        link: (it.planLink ?? null) as MedicationPlanLink | null,
+      }))
+      .filter((p: any) => (p.line.toCents ?? 0) > 0);
+    const newMonthly = prescribed.reduce((s: number, p: any) => s + (p.line.toCents ?? 0), 0) / 100;
+
+    const sub = customerId ? await this.findLiveMedicationSubscriptionForCustomer(customerId) : null;
+    const anyLinkedToPlan = prescribed.some((p: any) => p.link && p.link.kind !== 'new');
+    if (!sub) {
+      return {
+        // The doctor continued/replaced lines of a plan that has since ended.
+        mode: anyLinkedToPlan ? 'review' : 'new',
+        reviewReason: anyLinkedToPlan ? 'The monthly plan this prescription continues is no longer active.' : null,
+        subscriptionId: null,
+        resumesCancelled: false,
+        nextRenewal: null,
+        currentMonthly: 0,
+        newMonthly,
+        dueToday: anyLinkedToPlan ? 0 : newMonthly,
+        lines: prescribed.map((p: any) => p.line),
+      };
+    }
+
+    const live = liveMedicationItems(sub);
+    const claimed = new Set<string>();
+    const lines: MedicationPlanLine[] = [];
+    let reviewReason: string | null = null;
+    for (const { line, link } of prescribed) {
+      // Already applied by an earlier confirm of THIS visit (prices it created
+      // carry its appointmentId): it's on the plan now, so it continues.
+      const ours = live.find(
+        (x) => !claimed.has(x.itemId) && x.appointmentId === appointmentId && x.medicationId === line.medicationId,
+      );
+      if (ours && (!link || link.kind === 'new' || link.itemId !== ours.itemId)) {
+        claimed.add(ours.itemId);
+        lines.push({ ...line, action: ours.cents === line.toCents ? 'continue' : 'change', fromCents: ours.cents, itemId: ours.itemId });
+        continue;
+      }
+      if (!link) {
+        reviewReason = 'This prescription was saved before the doctor confirmed how it affects the current plan.';
+        lines.push(line);
+        continue;
+      }
+      if (link.kind === 'new') {
+        lines.push(line);
+        continue;
+      }
+      const target = live.find((x) => x.itemId === link.itemId);
+      if (!target || claimed.has(target.itemId) || (link.subscriptionId && link.subscriptionId !== sub.id)) {
+        reviewReason = `"${link.itemName || line.name}" is no longer on the patient's current plan.`;
+        lines.push(line);
+        continue;
+      }
+      claimed.add(target.itemId);
+      // A replace this visit already applied now bills the new medication itself.
+      const appliedHere = target.appointmentId === appointmentId && target.medicationId === line.medicationId;
+      const same = (link.kind === 'continue' || appliedHere) && target.cents === line.toCents;
+      lines.push({
+        ...line,
+        action: same ? 'continue' : 'change',
+        fromCents: target.cents,
+        itemId: target.itemId,
+        replacesName: link.kind === 'replace' ? link.itemName || target.name || null : null,
+      });
+    }
+    for (const x of live) {
+      if (claimed.has(x.itemId)) continue;
+      lines.push({
+        action: 'stop',
+        medicationId: x.medicationId,
+        name: x.name || 'Medication',
+        detail: null,
+        dosageSnapshot: null,
+        fromCents: x.cents,
+        toCents: null,
+        itemId: x.itemId,
+        billingStart: 'now',
+        replacesName: null,
+      });
+    }
+
+    const periodEnd = periodEndOf(sub);
+    const dueTodayCents = lines
+      .filter((l) => l.action === 'add' && l.billingStart === 'now')
+      .reduce((s, l) => s + (l.toCents ?? 0), 0);
+
+    const resumesCancelled = !!(sub.cancel_at_period_end || (sub as any).cancel_at);
+    const unchanged = !resumesCancelled && lines.every((l) => l.action === 'continue');
+    return {
+      mode: reviewReason ? 'review' : unchanged ? 'unchanged' : 'update',
+      reviewReason,
+      subscriptionId: sub.id,
+      resumesCancelled,
+      nextRenewal: periodEnd ? new Date(periodEnd * 1000) : null,
+      currentMonthly: live.reduce((s, x) => s + x.cents, 0) / 100,
+      newMonthly,
+      dueToday: reviewReason ? 0 : dueTodayCents / 100,
+      lines,
+    };
+  }
+
+  /** A monthly Stripe price for one prescribed medication, under a product named after it. */
+  private async createMedicationLinePrice(
+    line: MedicationPlanLine,
+    ctx: { appointmentId: string; userId: string; patientName: string; patientEmail: string; idem: string },
+  ): Promise<string> {
+    const key = `${ctx.idem}-${line.medicationId || norm16(line.name)}-${line.toCents}`;
+    const product = await this.stripe.products.create(
+      {
+        name: line.name,
+        metadata: {
+          appointmentId: ctx.appointmentId,
+          userId: ctx.userId,
+          medicationId: line.medicationId || '',
+          patientName: ctx.patientName,
+          patientEmail: ctx.patientEmail,
+          type: 'medication',
+        },
+      },
+      { idempotencyKey: `${key}-prod` },
+    );
+    const price = await this.stripe.prices.create(
+      {
+        unit_amount: line.toCents ?? 0,
+        currency: 'usd',
+        recurring: { interval: 'month' },
+        product: product.id,
+        metadata: {
+          appointmentId: ctx.appointmentId,
+          userId: ctx.userId,
+          type: 'medication',
+          medicationId: line.medicationId || '',
+        },
+      },
+      { idempotencyKey: `${key}-price` },
+    );
+    return price.id;
+  }
+
+  /**
+   * The doctor submitted a follow-up prescription (POST medications/apply).
+   * Billing follows the doctor's answers right away, with no patient step, and
+   * nothing is prorated:
+   *  1. "Charge now" medications first, before anything else changes: their
+   *     full monthly price on a one-off invoice (today until the next invoice),
+   *     charged to the saved card. If the card can't be charged, nothing is
+   *     changed and the doctor decides (onChargeFailure): send the patient that
+   *     invoice, or add the medication to the next invoice instead. With no
+   *     saved card the doctor already chose "send invoice" in the dialog.
+   *  2. Undo a scheduled cancellation (re-prescribed = continuing).
+   *  3. One subscription update, no proration: adds, swaps and stops all bill
+   *     from the next invoice. A sent invoice stays open for the patient until
+   *     the next invoice date, when it is voided and the medication bills with
+   *     the renewal (see voidPendingMedicationCharges).
+   * Charging first means a retry after a failure part-way never skips or
+   * repeats the charge: it finds the visit's existing invoice and carries on.
+   * First prescriptions (no monthly plan) are left to the patient's invoice page.
+   * Runs once per visit: billingAppliedAt locks the prescription.
+   */
+  async applyMedicationsAtSubmit(
+    appointmentId: string,
+    onChargeFailure?: 'send_invoice' | 'next_invoice',
+  ): Promise<MedicationSubmitResult> {
+    const appt = await this.prisma.appointment.findUnique({
+      where: { id: appointmentId },
+      include: { patient: true, medicationPayment: true },
+    });
+    if (!appt) throw new NotFoundException('Appointment not found');
+    if (appt.medicationPayment?.billingAppliedAt) {
+      return { mode: 'applied', message: 'Billing for this prescription was already applied.' };
+    }
+    const userId = appt.patientId;
+    const customerId = appt.patient.stripeCustomerId ?? null;
+    const invoice: any = await this.calculateMedicationInvoice(appointmentId, userId);
+    if (!invoice.items?.length) return { mode: 'none', message: 'No medications to bill.' };
+
+    const plan = await this.planMedicationChange(appointmentId, userId, invoice, customerId);
+    if (plan.mode === 'new') {
+      return { mode: 'new', message: 'The patient will receive an invoice to start their monthly plan.' };
+    }
+    if (plan.mode === 'review') {
+      return { mode: 'review', message: plan.reviewReason || "The patient's plan changed. Please re-check the prescription." };
+    }
+    if (!appt.patient.isSubscribed) {
+      throw new BadRequestException(
+        'This patient is not an active Performance member. Medications are member-only — send them a membership reminder first.',
+      );
+    }
+
+    const subscriptionId = plan.subscriptionId!;
+    if (plan.mode === 'unchanged') {
+      await this.linkVisitToLiveMedicationSubscription(appointmentId, subscriptionId, customerId!, plan.newMonthly);
+      // A retry after an earlier attempt charged the card but failed before
+      // recording it: record that payment now (never charge it again).
+      await this.recordPaidVisitCharge(appointmentId, userId, subscriptionId, customerId!);
+      await this.markMedicationBillingApplied(appointmentId);
+      return { mode: 'unchanged', message: 'Nothing changes: the medications continue on the current plan.', newMonthly: plan.newMonthly, nextRenewal: plan.nextRenewal };
+    }
+
+    const patientName = `${appt.patient.firstName || ''} ${appt.patient.lastName || ''}`.trim();
+    const email = appt.patient.primaryEmail || appt.patient.email || '';
+    const idem = medicationChangeIdem(appointmentId, plan);
+    const priceCtx = { appointmentId, userId, patientName, patientEmail: email, idem };
+
+    let sub = await this.stripe.subscriptions.retrieve(subscriptionId);
+
+    // 1. Charge now — before the plan changes.
+    let charged: { invoiceId: string | null; paymentIntentId: string | null; cents: number } | null = null;
+    let pending: { invoiceId: string; amount: number; reason: 'declined' | 'no_card' } | null = null;
+    let chargeNow = plan.lines.filter((l) => l.action === 'add' && l.billingStart === 'now');
+    if (chargeNow.length) {
+      const cardOnFile = await this.medicationCardOnFile(sub, customerId!);
+      let inv: any = await this.createMedicationChargeInvoice(appointmentId, userId, subscriptionId, customerId!, plan, chargeNow, cardOnFile, idem);
+      let declineReason: string | null = null;
+      if (inv.status !== 'paid' && cardOnFile && !onChargeFailure) {
+        try {
+          inv = await this.stripe.invoices.pay(inv.id, { off_session: true });
+        } catch (e: any) {
+          declineReason = e?.raw?.message || e?.message || 'The card was declined.';
+          console.warn(`Saved card declined for medication charge on ${appointmentId}: ${declineReason}`);
+          inv = await this.stripe.invoices.retrieve(inv.id);
+        }
+      }
+      const amount = (inv.amount_due ?? 0) / 100;
+      if (inv.status === 'paid') {
+        charged = { invoiceId: inv.id, paymentIntentId: await this.invoicePaymentIntentId(inv.id), cents: inv.amount_paid ?? 0 };
+      } else if (!cardOnFile || onChargeFailure === 'send_invoice') {
+        // No saved card (the doctor picked "Send invoice now"), or the doctor
+        // chose to send it after the card failed: the patient pays it.
+        await this.releaseMedicationChargeInvoice(inv.id);
+        pending = { invoiceId: inv.id, amount, reason: cardOnFile ? 'declined' : 'no_card' };
+      } else if (onChargeFailure === 'next_invoice') {
+        // The doctor chose to bill it with the next invoice instead: $0 today.
+        await this.stripe.invoices.voidInvoice(inv.id).catch((e) => console.error(`Could not void ${inv.id}: ${e.message}`));
+        for (const l of chargeNow) l.billingStart = 'next_invoice';
+        await this.setMedicationsBillingStart(appointmentId, chargeNow, 'next_invoice');
+        chargeNow = [];
+      } else {
+        // Card failed: change nothing. The doctor must send the invoice or move
+        // it to the next invoice (the invoice stays hidden from the patient).
+        const pm = cardOnFile ? await this.stripe.paymentMethods.retrieve(cardOnFile).catch(() => null) : null;
+        return {
+          mode: 'charge_failed',
+          message: `Couldn't charge ${pm?.card ? `${pm.card.brand} •••• ${pm.card.last4}` : 'the saved card'} ${`$${amount.toFixed(2)}`}. Choose how to bill it before the prescription is submitted.`,
+          chargeFailure: {
+            amount,
+            card: pm?.card ? { brand: pm.card.brand, last4: pm.card.last4 } : null,
+            reason: declineReason,
+            medications: chargeNow.map((l) => [l.name, l.detail].filter(Boolean).join(' ')),
+            nextRenewal: plan.nextRenewal,
+          },
+        };
+      }
+    }
+
+    // 2. Re-prescribed = continuing: undo a scheduled cancellation.
+    if (sub.cancel_at_period_end || (sub as any).cancel_at) {
+      sub = await this.stripe.subscriptions.update(
+        subscriptionId,
+        (sub as any).cancel_at ? { cancel_at: '' } : { cancel_at_period_end: false },
+      );
+    }
+    // 3. The plan itself.
+    await this.applyMedicationItems(subscriptionId, plan, priceCtx);
+
+    await this.finalizeMedicationChange(appointmentId, userId, subscriptionId, customerId!, plan, invoice, charged, pending);
+    await this.markMedicationBillingApplied(appointmentId, pending);
+
+    if (pending) {
+      await this.sendMedicationChargePendingEmail(appointmentId, chargeNow, pending, plan.nextRenewal).catch((e) =>
+        console.error(`Pending medication charge email failed for ${appointmentId}: ${e.message}`),
+      );
+    }
+    const usd = (n: number) => `$${n.toFixed(2)}`;
+    return {
+      mode: 'update',
+      newMonthly: plan.newMonthly,
+      nextRenewal: plan.nextRenewal,
+      chargedToday: (charged?.cents ?? 0) / 100,
+      pendingCharge: pending ? { amount: pending.amount, reason: pending.reason } : null,
+      message: pending
+        ? pending.reason === 'declined'
+          ? `The patient has been emailed a ${usd(pending.amount)} invoice and can pay it from their portal. If unpaid, it moves to the next invoice. Don't ship until paid.`
+          : `No card on file: the patient has been emailed a ${usd(pending.amount)} invoice. Don't ship until paid.`
+        : charged
+          ? `Charged ${usd(charged.cents / 100)} to the saved card. Plan updated.`
+          : 'Plan updated. Nothing charged today; changes bill from the next invoice.',
+    };
+  }
+
+  private async markMedicationBillingApplied(
+    appointmentId: string,
+    pending: { invoiceId: string; amount: number; reason: 'declined' | 'no_card' } | null = null,
+  ) {
+    await this.prisma.medicationPayment.update({
+      where: { appointmentId },
+      data: {
+        billingAppliedAt: new Date(),
+        pendingChargeInvoiceId: pending?.invoiceId ?? null,
+        pendingChargeAmount: pending?.amount ?? null,
+        pendingChargeReason: pending?.reason ?? null,
+      },
+    });
+  }
+
+  /** Emails the patient that a "charge now" medication still needs paying (declined card / no card). */
+  private async sendMedicationChargePendingEmail(
+    appointmentId: string,
+    lines: { name: string; detail?: string | null; toCents?: number | null }[] | { name: string; amount: number }[],
+    pending: { amount: number; reason: 'declined' | 'no_card' },
+    nextRenewal: Date | null,
+  ) {
+    const appt = await this.prisma.appointment.findUnique({ where: { id: appointmentId }, include: { patient: true } });
+    const patient = appt?.patient;
+    const to = patient?.primaryEmail || patient?.email;
+    if (!patient || !to) return;
+    const name = `${patient.firstName || ''} ${patient.lastName || ''}`.trim() || 'there';
+    const link = this.appointmentsService.patientLink(patient, `/dashboard/care-plan-details/${appointmentId}`);
+    const items = (lines as any[]).map((l) =>
+      'amount' in l ? l : { name: [l.name, l.detail].filter(Boolean).join(' '), amount: (l.toCents ?? 0) / 100 },
+    );
+    await this.mailerService.sendMedicationChargePendingEmail(to, name, link, items, pending.amount, pending.reason, nextRenewal);
+  }
+
+  /**
+   * Doctor's prescribe dialog: who this patient is billing-wise.
+   *  - membership: medications are member-only. A patient with no current
+   *    Stripe subscription of any kind is treated as first-time (their invoice
+   *    includes the membership); anyone else must be an active member, or the
+   *    doctor is blocked from prescribing.
+   *  - plan: the lines of their live medication subscription, so the doctor can
+   *    say what each pick continues or replaces (null when they have none).
+   *  - card: the saved card "charge now" would use (null → "send invoice").
+   */
+  async getPrescribeContextForAppointment(appointmentId: string) {
+    const appt = await this.prisma.appointment.findUnique({
+      where: { id: appointmentId },
+      select: { medications: true, patient: { select: { stripeCustomerId: true, isSubscribed: true } } },
+    });
+    if (!appt) throw new NotFoundException('Appointment not found');
+    const customerId = appt.patient?.stripeCustomerId ?? null;
+
+    const subs = customerId ? (await this.stripe.subscriptions.list({ customer: customerId, status: 'all', limit: 100 })).data : [];
+    const current = subs.filter((s) => ['active', 'trialing', 'past_due'].includes(s.status));
+    const firstTime = current.length === 0;
+    const member = !!appt.patient?.isSubscribed;
+
+    const sub = customerId ? await this.findLiveMedicationSubscriptionForCustomer(customerId) : null;
+    let plan: any = null;
+    if (sub) {
+      const periodEnd = periodEndOf(sub);
+      const items = liveMedicationItems(sub);
+      const ids = items.map((i) => i.medicationId).filter(Boolean) as string[];
+      const catalogue = ids.length
+        ? await this.prisma.medication.findMany({ where: { id: { in: ids } }, select: { id: true, strength: true, dose: true } })
+        : [];
+      plan = {
+        subscriptionId: sub.id,
+        // 'active' = paid up; 'past_due' = last invoice failed. The doctor's
+        // modal pre-selects the plan's medications only when it's 'active'.
+        status: sub.status,
+        nextRenewal: periodEnd ? new Date(periodEnd * 1000) : null,
+        cancelling: !!(sub.cancel_at_period_end || (sub as any).cancel_at),
+        currentMonthly: items.reduce((s, x) => s + x.cents, 0) / 100,
+        items: items.map(({ itemId, medicationId, name, cents }) => {
+          const c = catalogue.find((m) => m.id === medicationId);
+          return { itemId, medicationId, name, detail: c ? [c.strength, c.dose].filter(Boolean).join(' ') || null : null, monthly: cents / 100 };
+        }),
+      };
+    }
+
+    let card: { brand: string; last4: string } | null = null;
+    if (sub && customerId) {
+      const pmId = await this.medicationCardOnFile(sub, customerId).catch(() => null);
+      if (pmId) {
+        const pm = await this.stripe.paymentMethods.retrieve(pmId).catch(() => null);
+        if (pm?.card) card = { brand: pm.card.brand, last4: pm.card.last4 };
+      }
+    }
+
+    // A "charge now" that failed and is waiting for the doctor's decision, so the
+    // choice is offered again even after the dialog was closed (it reopens read-only).
+    let chargeFailure: any = null;
+    if (customerId) {
+      const open = (await this.visitChargeInvoices(customerId, appointmentId)).find(
+        (i) => i.status === 'open' && i.metadata?.awaitingDoctor,
+      );
+      if (open) {
+        chargeFailure = {
+          amount: (open.amount_due ?? 0) / 100,
+          card,
+          reason: null,
+          medications: (open.lines?.data || []).map((l: any) => l.description || 'Medication'),
+          nextRenewal: plan?.nextRenewal ?? null,
+        };
+      }
+    }
+    // A follow-up whose prescription was saved but billing never ran (it failed,
+    // and the dialog was closed): the locked view offers "Retry billing".
+    const row = await this.prisma.medicationPayment.findUnique({
+      where: { appointmentId },
+      select: { billingAppliedAt: true, status: true },
+    });
+    const billingPending =
+      !!plan &&
+      !chargeFailure &&
+      !row?.billingAppliedAt &&
+      row?.status !== 'SUCCEEDED' &&
+      this.appointmentsService.hasPrescribedMedications(appt.medications);
+
+    return {
+      membership: { active: member, firstTime, blocked: !firstTime && !member },
+      card,
+      plan,
+      chargeFailure,
+      billingPending,
+    };
+  }
+
+  /** Staff: email a lapsed member to renew their Performance membership so medications can be prescribed. */
+  async sendMembershipReminder(appointmentId: string) {
+    const appt = await this.prisma.appointment.findUnique({
+      where: { id: appointmentId },
+      include: { patient: true, doctor: { select: { firstName: true, lastName: true } } },
+    });
+    if (!appt) throw new NotFoundException('Appointment not found');
+    const to = appt.patient.primaryEmail || appt.patient.email;
+    if (!to) throw new BadRequestException('This patient has no email address on file.');
+    const name = `${appt.patient.firstName || ''} ${appt.patient.lastName || ''}`.trim() || 'there';
+    const doctorName = appt.doctor ? `Dr. ${`${appt.doctor.firstName || ''} ${appt.doctor.lastName || ''}`.trim()}` : 'Your doctor';
+    const link = this.appointmentsService.patientLink(appt.patient, '/profile');
+    await this.mailerService.sendMembershipRequiredEmail(to, name, link, doctorName);
+    return { sentTo: to, sentAt: new Date() };
+  }
+
+  /**
+   * What the patient owes on medications right now, for the dashboard and care
+   * plan pop-up:
+   *  - charge: a "charge now" the saved card declined (or no card) — shown until
+   *    the next invoice date, when it is voided and billed with the renewal.
+   *  - renewal: the monthly medication invoice, unpaid — shown from 3 days after
+   *    its date (Stripe retries first), or right away when it absorbed a pending
+   *    charge the patient was already looking at.
+   * Paying either one pays that same Stripe invoice, so Stripe's own retries stop.
+   */
+  async getPendingMedicationPayments(userId: string) {
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { stripeCustomerId: true } });
+    const customerId = user?.stripeCustomerId;
+    if (!customerId) return [];
+    const open = await this.stripe.invoices.list({ customer: customerId, status: 'open', limit: 20 });
+    const subs = new Map<string, Stripe.Subscription | null>();
+    const getSub = async (id: string) => {
+      if (!subs.has(id)) subs.set(id, await this.stripe.subscriptions.retrieve(id).catch(() => null));
+      return subs.get(id) ?? null;
+    };
+    const out: any[] = [];
+    for (const raw of open.data) {
+      const inv: any = raw;
+      if (inv.metadata?.type === 'medication_change') {
+        // Card failed and the doctor hasn't chosen "send invoice" / "next invoice" yet.
+        if (inv.metadata?.awaitingDoctor) continue;
+        const sub = inv.metadata.subscriptionId ? await getSub(inv.metadata.subscriptionId) : null;
+        // The renewal it was waiting for already happened (missed webhook):
+        // the medication billed with it, so this one is no longer owed.
+        if (sub && (periodStartOf(sub) ?? 0) > inv.created) {
+          await this.voidMedicationChargeInvoice(inv.id);
+          continue;
+        }
+        const end = sub ? periodEndOf(sub) : null;
+        out.push(await this.pendingMedicationPaymentView(inv.id, 'charge', end ? new Date(end * 1000) : null));
+        continue;
+      }
+      await this.normalizeInvoice(inv);
+      if (!inv.subscription || inv.billing_reason !== 'subscription_cycle') continue;
+      const sub = await getSub(typeof inv.subscription === 'string' ? inv.subscription : inv.subscription.id);
+      if (sub?.metadata?.type !== 'medication_subscription') continue;
+      const ageDays = (Date.now() / 1000 - inv.created) / 86400;
+      if (ageDays < 3 && inv.metadata?.showNow !== '1') continue;
+      out.push(await this.pendingMedicationPaymentView(inv.id, 'renewal'));
+    }
+    return out;
+  }
+
+  private async pendingMedicationPaymentView(invoiceId: string, kind: 'charge' | 'renewal', coversUntil: Date | null = null) {
+    const inv: any = await this.stripe.invoices.retrieve(invoiceId, { expand: ['confirmation_secret'] });
+    return {
+      invoiceId: inv.id,
+      kind,
+      // charge: the date it covers until (the next monthly invoice), and why it wasn't paid automatically.
+      coversUntil,
+      reason: kind === 'charge' ? (inv.default_payment_method ? 'declined' : 'no_card') : null,
+      amount: (inv.amount_due ?? 0) / 100,
+      invoiceDate: new Date(inv.created * 1000),
+      appointmentId: inv.metadata?.appointmentId || null,
+      lines: (inv.lines?.data || []).map((l: any) => ({ description: l.description || 'Medication', amount: (l.amount ?? 0) / 100 })),
+      clientSecret: inv.confirmation_secret?.client_secret ?? null,
+    };
+  }
+
+  /**
+   * The patient paid a pending medication invoice from the pop-up. The card they
+   * used becomes the one their renewals use. A paid "charge now" clears the
+   * visit's pending state (the medication can ship) and goes in the ledger; a
+   * paid renewal is recorded by the invoice webhook. No confirmation email.
+   */
+  async confirmPendingMedicationPayment(userId: string, invoiceId: string) {
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { stripeCustomerId: true } });
+    const inv: any = await this.stripe.invoices.retrieve(invoiceId);
+    const customer = typeof inv.customer === 'string' ? inv.customer : inv.customer?.id;
+    if (!user?.stripeCustomerId || customer !== user.stripeCustomerId) throw new ForbiddenException('Not your invoice');
+    if (inv.status !== 'paid') throw new BadRequestException('Payment not completed yet');
+
+    await this.normalizeInvoice(inv);
+    const subscriptionId: string | null =
+      inv.metadata?.subscriptionId || (typeof inv.subscription === 'string' ? inv.subscription : inv.subscription?.id) || null;
+    const paymentIntentId = await this.invoicePaymentIntentId(invoiceId);
+    if (paymentIntentId && subscriptionId) {
+      const pi = await this.stripe.paymentIntents.retrieve(paymentIntentId).catch(() => null);
+      const card = typeof pi?.payment_method === 'string' ? pi.payment_method : pi?.payment_method?.id;
+      if (card) {
+        await this.stripe.subscriptions
+          .update(subscriptionId, { default_payment_method: card })
+          .catch((e) => console.error(`Could not set the new card on ${subscriptionId}: ${e.message}`));
+      }
+    }
+
+    if (inv.metadata?.type === 'medication_change') {
+      const row = await this.prisma.medicationPayment.findFirst({ where: { pendingChargeInvoiceId: invoiceId } });
+      if (row) {
+        await this.prisma.medicationPayment.update({
+          where: { id: row.id },
+          data: { pendingChargeInvoiceId: null, pendingChargeAmount: null, pendingChargeReason: null },
+        });
+        await this.clearMedicationsAwaitingPayment(row.appointmentId, true);
+        await this.paymentLedger.upsertFromStripe({
+          receiptUrl: inv.hosted_invoice_url || null,
+          hostedInvoiceUrl: inv.hosted_invoice_url || null,
+          stripeInvoiceId: inv.id,
+          stripePaymentIntentId: paymentIntentId,
+          stripeSubscriptionId: subscriptionId,
+          stripeCustomerId: customer,
+          userId,
+          appointmentId: row.appointmentId,
+          channel: 'PLATFORM',
+          category: 'MEDICATION',
+          billing: 'ONE_TIME',
+          amount: (inv.amount_paid ?? 0) / 100,
+          currency: 'usd',
+          status: 'SUCCEEDED',
+          paidAt: new Date(),
+          note: 'Medication added mid-cycle (full month until next invoice)',
+          lineItems: (inv.lines?.data || []).map((l: any) => ({
+            description: l.description || 'Medication',
+            quantity: 1,
+            unitAmount: (l.amount ?? 0) / 100,
+            isSubscription: false,
+          })),
+          skipMedicationLifecycle: true,
+        });
+      }
+    }
+    return { success: true };
+  }
+
+  /**
+   * The monthly medication invoice came round: "charge now" invoices still
+   * unpaid for that subscription are voided — the medication was put on the
+   * subscription when the doctor submitted, so this renewal bills it. If the
+   * renewal itself failed and absorbed one, the patient (who was already looking
+   * at a pending bill) sees the renewal straight away instead of after 3 days.
+   */
+  private async voidPendingMedicationCharges(subscriptionId: string, renewalInvoice: any, renewalPaid: boolean) {
+    const rows = await this.prisma.medicationPayment.findMany({
+      where: { stripeSubscriptionId: subscriptionId, pendingChargeInvoiceId: { not: null } },
+    });
+    let voided = 0;
+    for (const row of rows) {
+      if (await this.voidMedicationChargeInvoice(row.pendingChargeInvoiceId!)) voided++;
+    }
+    if (voided && !renewalPaid && renewalInvoice?.id) {
+      await this.stripe.invoices
+        .update(renewalInvoice.id, { metadata: { ...(renewalInvoice.metadata || {}), showNow: '1' } })
+        .catch((e) => console.error(`Could not flag renewal ${renewalInvoice.id}: ${e.message}`));
+    }
+  }
+
+  /** Voids one "charge now" invoice (if still open) and clears the visit's pending state. */
+  private async voidMedicationChargeInvoice(invoiceId: string): Promise<boolean> {
+    let voided = false;
+    try {
+      const inv = await this.stripe.invoices.retrieve(invoiceId);
+      if (inv.status === 'open') {
+        await this.stripe.invoices.voidInvoice(invoiceId);
+        voided = true;
+      }
+    } catch (e: any) {
+      console.error(`Could not void medication charge invoice ${invoiceId}: ${e.message}`);
+    }
+    const row = await this.prisma.medicationPayment.findFirst({ where: { pendingChargeInvoiceId: invoiceId } });
+    if (row) {
+      await this.prisma.medicationPayment.update({
+        where: { id: row.id },
+        data: { pendingChargeInvoiceId: null, pendingChargeAmount: null, pendingChargeReason: null },
+      });
+      // It now ships with the renewal; drop the "awaiting payment" mark only.
+      await this.clearMedicationsAwaitingPayment(row.appointmentId, false);
+    }
+    return voided;
+  }
+
+  /** Removes the "awaiting payment" mark (and, when paid early, the start date) from a visit's medications. */
+  private async clearMedicationsAwaitingPayment(appointmentId: string, paidNow: boolean) {
+    try {
+      const appt = await this.prisma.appointment.findUnique({ where: { id: appointmentId }, select: { medications: true } });
+      const meds: any = appt?.medications;
+      if (!meds || typeof meds !== 'object') return;
+      for (const entries of Object.values(meds)) {
+        if (!Array.isArray(entries)) continue;
+        for (const e of entries) {
+          if (!e || typeof e !== 'object' || !e.awaitingPayment) continue;
+          delete e.awaitingPayment;
+          if (paidNow) delete e.startsOn;
+        }
+      }
+      await this.prisma.appointment.update({ where: { id: appointmentId }, data: { medications: meds } });
+    } catch (e: any) {
+      console.error(`Could not clear awaiting payment on ${appointmentId}: ${e.message}`);
+    }
+  }
+
+  /**
+   * Daily: monthly medication invoices still unpaid 3+ days after their date get
+   * one email (then left past due; staff follow up). Marked on the Stripe
+   * invoice so a re-run, or the other app sharing this Stripe account, skips it.
+   */
+  @Cron('0 15 * * *')
+  async sendUnpaidMedicationInvoiceAlerts() {
+    const now = Math.floor(Date.now() / 1000);
+    try {
+      for await (const raw of this.stripe.invoices.list({ status: 'open', created: { gte: now - 14 * 86400, lte: now - 3 * 86400 }, limit: 100 })) {
+        const inv: any = raw;
+        if (inv.metadata?.unpaidAlertSentAt) continue;
+        await this.normalizeInvoice(inv);
+        if (!inv.subscription || inv.billing_reason !== 'subscription_cycle') continue;
+        const sub = await this.stripe.subscriptions
+          .retrieve(typeof inv.subscription === 'string' ? inv.subscription : inv.subscription.id)
+          .catch(() => null);
+        if (sub?.metadata?.type !== 'medication_subscription') continue;
+        const customer = typeof inv.customer === 'string' ? inv.customer : inv.customer?.id;
+        const patient = await this.prisma.user.findFirst({ where: { stripeCustomerId: customer } });
+        const to = patient?.primaryEmail || patient?.email;
+        if (!patient || !to) continue;
+        // Re-read and mark first, so two runs can't both send.
+        const fresh: any = await this.stripe.invoices.retrieve(inv.id);
+        if (fresh.status !== 'open' || fresh.metadata?.unpaidAlertSentAt) continue;
+        await this.stripe.invoices.update(inv.id, { metadata: { ...(fresh.metadata || {}), unpaidAlertSentAt: new Date().toISOString() } });
+        await this.mailerService
+          .sendMedicationRenewalUnpaidEmail(
+            to,
+            `${patient.firstName || ''} ${patient.lastName || ''}`.trim() || 'there',
+            this.appointmentsService.patientLink(patient, '/dashboard/home'),
+            (inv.amount_due ?? 0) / 100,
+            new Date(inv.created * 1000),
+            (inv.lines?.data || []).map((l: any) => ({ name: l.description || 'Medication', amount: (l.amount ?? 0) / 100 })),
+          )
+          .catch((e) => console.error(`Unpaid medication invoice email failed for ${inv.id}: ${e.message}`));
+      }
+    } catch (e: any) {
+      console.error(`sendUnpaidMedicationInvoiceAlerts failed: ${e.message}`);
+    }
+  }
+
+  /** The card renewals use: the subscription's, else the customer's default. */
+  private async medicationCardOnFile(sub: Stripe.Subscription, customerId: string): Promise<string | null> {
+    const fromSub = sub.default_payment_method;
+    if (fromSub) return typeof fromSub === 'string' ? fromSub : fromSub.id;
+    const customer: any = await this.stripe.customers.retrieve(customerId);
+    const fromCustomer = customer?.invoice_settings?.default_payment_method;
+    if (fromCustomer) return typeof fromCustomer === 'string' ? fromCustomer : fromCustomer.id;
+    return null;
+  }
+
+  /**
+   * This visit's existing "charge now" invoices (open or paid), newest first.
+   * One visit has at most one that counts, so retries reuse it.
+   */
+  private async visitChargeInvoices(customerId: string, appointmentId: string): Promise<any[]> {
+    const found: any[] = [];
+    for (const status of ['paid', 'open'] as const) {
+      const res = await this.stripe.invoices.list({ customer: customerId, status, limit: 100 });
+      found.push(...res.data.filter((i: any) => i.metadata?.type === 'medication_change' && i.metadata?.appointmentId === appointmentId));
+    }
+    return found.sort((a, b) => b.created - a.created);
+  }
+
+  /** The patient can now see (and pay) a "charge now" invoice the doctor chose to send. */
+  private async releaseMedicationChargeInvoice(invoiceId: string) {
+    const inv: any = await this.stripe.invoices.retrieve(invoiceId);
+    if (inv.metadata?.awaitingDoctor) {
+      await this.stripe.invoices.update(invoiceId, { metadata: { awaitingDoctor: '' } });
+    }
+  }
+
+  /** Saves the doctor's "add to next invoice" on the prescription (labels, ship date). */
+  private async setMedicationsBillingStart(appointmentId: string, lines: MedicationPlanLine[], billingStart: 'now' | 'next_invoice') {
+    const appt = await this.prisma.appointment.findUnique({ where: { id: appointmentId }, select: { medications: true } });
+    const meds: any = appt?.medications;
+    if (!meds || typeof meds !== 'object') return;
+    const ids = new Set(lines.map((l) => l.medicationId).filter(Boolean));
+    for (const entries of Object.values(meds)) {
+      if (!Array.isArray(entries)) continue;
+      for (const e of entries) if (e && typeof e === 'object' && ids.has(e.id)) e.billingStart = billingStart;
+    }
+    await this.prisma.appointment.update({ where: { id: appointmentId }, data: { medications: meds } });
+  }
+
+  /**
+   * An earlier attempt for this visit charged the card but failed before it was
+   * recorded: put that payment in the ledger. Idempotent (keyed on the invoice).
+   */
+  private async recordPaidVisitCharge(appointmentId: string, userId: string, subscriptionId: string, customerId: string) {
+    const paid = (await this.visitChargeInvoices(customerId, appointmentId)).find((i) => i.status === 'paid');
+    if (!paid) return;
+    await this.paymentLedger.upsertFromStripe({
+      receiptUrl: paid.hosted_invoice_url || null,
+      hostedInvoiceUrl: paid.hosted_invoice_url || null,
+      stripeInvoiceId: paid.id,
+      stripePaymentIntentId: await this.invoicePaymentIntentId(paid.id),
+      stripeSubscriptionId: subscriptionId,
+      stripeCustomerId: customerId,
+      userId,
+      appointmentId,
+      channel: 'PLATFORM',
+      category: 'MEDICATION',
+      billing: 'ONE_TIME',
+      amount: (paid.amount_paid ?? 0) / 100,
+      currency: 'usd',
+      status: 'SUCCEEDED',
+      paidAt: paid.status_transitions?.paid_at ? new Date(paid.status_transitions.paid_at * 1000) : new Date(),
+      note: 'Medication added mid-cycle (full month until next invoice)',
+      lineItems: (paid.lines?.data || []).map((l: any) => ({
+        description: l.description || 'Medication',
+        quantity: 1,
+        unitAmount: (l.amount ?? 0) / 100,
+        isSubscription: false,
+      })),
+      skipMedicationLifecycle: true,
+    });
+  }
+
+  /**
+   * Finalized one-off invoice for the full monthly price of each "charge now"
+   * medication, covering today until the next invoice. Kept off the subscription
+   * so the next invoice bills only the regular month. One per visit: a retry
+   * reuses the visit's paid or open invoice for the same amount (so the card is
+   * never charged twice), and voids one left over from different prescriptions.
+   * New invoices start hidden from the patient (awaitingDoctor) until the
+   * charge succeeds or the doctor chooses to send it.
+   */
+  private async createMedicationChargeInvoice(
+    appointmentId: string,
+    userId: string,
+    subscriptionId: string,
+    customerId: string,
+    plan: MedicationChangePlan,
+    lines: MedicationPlanLine[],
+    cardOnFile: string | null,
+    idem: string,
+  ) {
+    const until = plan.nextRenewal ? ` (until ${plan.nextRenewal.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })})` : '';
+    const cents = lines.reduce((t, l) => t + (l.toCents ?? 0), 0);
+    const existing = await this.visitChargeInvoices(customerId, appointmentId);
+    const reuse = existing.find((i) => (i.status === 'paid' ? i.amount_paid : i.amount_due) === cents);
+    for (const stale of existing) {
+      if (stale !== reuse && stale.status === 'open') {
+        await this.stripe.invoices.voidInvoice(stale.id).catch((e) => console.error(`Could not void ${stale.id}: ${e.message}`));
+      }
+    }
+    if (reuse) return reuse;
+
+    let inv: any = await this.stripe.invoices.create(
+      {
+        customer: customerId,
+        collection_method: 'charge_automatically',
+        auto_advance: false,
+        pending_invoice_items_behavior: 'exclude',
+        ...(cardOnFile ? { default_payment_method: cardOnFile } : {}),
+        description: `Medication added to your monthly plan${until}`,
+        metadata: { type: 'medication_change', appointmentId, userId, subscriptionId, awaitingDoctor: '1' },
+      },
+      { idempotencyKey: `${idem}-inv` },
+    );
+    // A retry gets Stripe's cached create response ("draft"), so read it fresh.
+    inv = await this.stripe.invoices.retrieve(inv.id);
+    if (inv.status === 'draft') {
+      for (const [i, l] of lines.entries()) {
+        await this.stripe.invoiceItems.create(
+          {
+            customer: customerId,
+            invoice: inv.id,
+            amount: l.toCents ?? 0,
+            currency: 'usd',
+            description: `${[l.name, l.detail].filter(Boolean).join(' ')}${until}`,
+            metadata: { medicationId: l.medicationId || '', appointmentId, type: 'medication' },
+          },
+          { idempotencyKey: `${idem}-ii-${i}` },
+        );
+      }
+      inv = await this.stripe.invoices.finalizeInvoice(inv.id, { auto_advance: false });
+    }
+    return inv;
+  }
+
+  /** The PaymentIntent that paid an invoice (Clover moved it to invoice.payments). */
+  private async invoicePaymentIntentId(invoiceId: string): Promise<string | null> {
+    try {
+      const inv: any = await this.stripe.invoices.retrieve(invoiceId, { expand: ['payments'] });
+      const pi = inv.payments?.data?.find((p: any) => p.status === 'paid')?.payment?.payment_intent ?? inv.payment_intent;
+      return (typeof pi === 'string' ? pi : pi?.id) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Step 2 of applyMedicationsAtSubmit, from the plan made before anything was
+   * applied. One update, no proration: the next invoice bills the new set.
+   */
+  private async applyMedicationItems(
+    subscriptionId: string,
+    plan: MedicationChangePlan,
+    priceCtx: { appointmentId: string; userId: string; patientName: string; patientEmail: string; idem: string },
+  ) {
+    // Never strip the last item: if only stops are left the patient should
+    // cancel instead (whole-plan cancel keeps the current month).
+    if (!plan.lines.some((l) => l.action !== 'stop')) return;
+    const items: Stripe.SubscriptionUpdateParams.Item[] = [];
+    for (const l of plan.lines) {
+      if (l.action === 'add') items.push({ price: await this.createMedicationLinePrice(l, priceCtx), quantity: 1 });
+      if (l.action === 'change') items.push({ id: l.itemId!, price: await this.createMedicationLinePrice(l, priceCtx), quantity: 1 });
+      if (l.action === 'stop') items.push({ id: l.itemId!, deleted: true });
+    }
+    if (!items.length) return;
+    await this.stripe.subscriptions.update(
+      subscriptionId,
+      { items, proration_behavior: 'none' },
+      { idempotencyKey: `${priceCtx.idem}-items` },
+    );
+  }
+
+  /**
+   * Point this visit at the live subscription and mark it paid. Shared by
+   * "nothing changed" and a finished change.
+   */
+  private async linkVisitToLiveMedicationSubscription(
+    appointmentId: string,
+    subscriptionId: string,
+    customerId: string,
+    newMonthly: number,
+    extra: { paymentIntent?: string | null } = {},
+  ) {
+    const sub = await this.stripe.subscriptions.retrieve(subscriptionId);
+    const periodEnd = periodEndOf(sub);
+    const data = {
+      stripeSubscriptionId: subscriptionId,
+      stripeCustomerId: customerId,
+      amount: newMonthly,
+      status: 'SUCCEEDED' as const,
+      paidAt: new Date(),
+      subscriptionStatus: (sub.cancel_at_period_end || (sub as any).cancel_at ? 'canceling' : sub.status) as any,
+      subscriptionEndDate: periodEnd ? new Date(periodEnd * 1000) : null,
+      subscriptionCanceledAt: null,
+      ...(extra.paymentIntent ? { paymentIntent: extra.paymentIntent } : {}),
+    };
+    await this.prisma.medicationPayment.upsert({
+      where: { appointmentId },
+      create: { appointmentId, currency: 'usd', ...data },
+      update: data,
+    });
+  }
+
+  /**
+   * Records a finished change: visit row, the "starts on" date of medications
+   * held for the next invoice, active medication set, ledger row for any charge.
+   */
+  private async finalizeMedicationChange(
+    appointmentId: string,
+    userId: string,
+    subscriptionId: string,
+    customerId: string,
+    plan: MedicationChangePlan,
+    invoice: any,
+    charged: { invoiceId: string | null; paymentIntentId: string | null; cents: number } | null,
+    pending: { invoiceId: string; amount: number; reason: 'declined' | 'no_card' } | null = null,
+  ) {
+    await this.linkVisitToLiveMedicationSubscription(appointmentId, subscriptionId, customerId, plan.newMonthly, {
+      paymentIntent: charged?.paymentIntentId,
+    });
+
+    // "Add to next invoice" medications ship with that invoice; the date sits on
+    // the prescription so the chart and whoever ships can see it.
+    const deferred = plan.lines.filter((l) => l.action === 'add' && l.billingStart === 'next_invoice');
+    if (deferred.length && plan.nextRenewal) {
+      await this.markMedicationsStartOn(appointmentId, deferred, plan.nextRenewal);
+    }
+    // "Charge now" that wasn't paid: don't ship until the patient pays it, or
+    // until it bills with the next invoice.
+    if (pending) {
+      const unpaid = plan.lines.filter((l) => l.action === 'add' && l.billingStart === 'now');
+      await this.markMedicationsStartOn(appointmentId, unpaid, plan.nextRenewal, true);
+    }
+
+    const names = (invoice.items || []).map((i: any) => i.name).join(', ');
+    await this.stripe.subscriptions
+      .update(subscriptionId, { metadata: { medications: names.substring(0, 500), latestAppointmentId: appointmentId } })
+      .catch((e) => console.error(`Could not update medication subscription metadata: ${e.message}`));
+
+    let recordId: string | null = null;
+    if (charged && charged.cents > 0 && (charged.invoiceId || charged.paymentIntentId)) {
+      let hostedInvoiceUrl: string | null = null;
+      let lineItems: any[] = [];
+      if (charged.invoiceId) {
+        try {
+          const paidInv: any = await this.stripe.invoices.retrieve(charged.invoiceId);
+          hostedInvoiceUrl = paidInv.hosted_invoice_url || null;
+          lineItems = (paidInv.lines?.data || [])
+            .filter((l: any) => (l.amount ?? 0) > 0)
+            .map((l: any) => ({
+              description: l.description || 'Medication',
+              quantity: 1,
+              unitAmount: (l.amount ?? 0) / 100,
+              isSubscription: false,
+            }));
+        } catch (e: any) {
+          console.error(`Could not read medication change invoice ${charged.invoiceId}: ${e.message}`);
+        }
+      }
+      recordId = await this.paymentLedger.upsertFromStripe({
+        receiptUrl: hostedInvoiceUrl,
+        hostedInvoiceUrl,
+        stripeInvoiceId: charged.invoiceId,
+        stripePaymentIntentId: charged.paymentIntentId,
+        stripeSubscriptionId: subscriptionId,
+        stripeCustomerId: customerId,
+        userId,
+        appointmentId,
+        channel: 'PLATFORM',
+        category: 'MEDICATION',
+        billing: 'ONE_TIME',
+        amount: charged.cents / 100,
+        currency: 'usd',
+        status: 'SUCCEEDED',
+        paidAt: new Date(),
+        note: 'Medication added mid-cycle (full month until next invoice)',
+        lineItems,
+        skipMedicationLifecycle: true,
+      });
+    }
+
+    await this.paymentLedger.replaceActiveMedicationSet({
+      userId,
+      stripeSubscriptionId: subscriptionId,
+      startedAt: new Date(),
+      sourcePaymentRecordId: recordId,
+      items: (invoice.items || []).map((it: any) => ({
+        medicationId: it.medicationId ?? null,
+        medicationName: [it.name, it.strength, it.dose].filter(Boolean).join(' '),
+        dosageSnapshot: [it.strength, it.dose, it.frequency, it.route].filter(Boolean).join(' ') || null,
+      })),
+    });
+  }
+
+  /** Stamps startsOn on the matching entries of the appointment's medications JSON. */
+  private async markMedicationsStartOn(
+    appointmentId: string,
+    lines: MedicationPlanLine[],
+    startsOn: Date | null,
+    awaitingPayment = false,
+  ) {
+    try {
+      const appt = await this.prisma.appointment.findUnique({ where: { id: appointmentId }, select: { medications: true } });
+      const meds: any = appt?.medications;
+      if (!meds || typeof meds !== 'object') return;
+      const ids = new Set(lines.map((l) => l.medicationId).filter(Boolean));
+      const iso = startsOn ? startsOn.toISOString() : null;
+      for (const entries of Object.values(meds)) {
+        if (!Array.isArray(entries)) continue;
+        for (const e of entries) {
+          if (!e || typeof e !== 'object' || !ids.has(e.id)) continue;
+          if (iso) e.startsOn = iso;
+          if (awaitingPayment) e.awaitingPayment = true;
+        }
+      }
+      await this.prisma.appointment.update({ where: { id: appointmentId }, data: { medications: meds } });
+    } catch (e: any) {
+      console.error(`Could not mark start date on medications for ${appointmentId}: ${e.message}`);
+    }
+  }
+
+  /**
+   * A signed follow-up that prescribes exactly what the patient already pays
+   * for needs no invoice: link it to the live subscription so the patient,
+   * the chart and reminders all see it as covered. Only after signing (a paid
+   * row locks the medications). Best-effort, never throws.
+   */
+  private async linkIfCoveredByLiveSubscription(appointmentId: string): Promise<boolean> {
+    try {
+      const appt = await this.prisma.appointment.findUnique({
+        where: { id: appointmentId },
+        select: { patientId: true, notesSignedAt: true, medications: true, patient: { select: { stripeCustomerId: true } } },
+      });
+      if (!appt?.notesSignedAt || !appt.patient?.stripeCustomerId) return false;
+      if (!this.appointmentsService.hasPrescribedMedications(appt.medications)) return false;
+      const plan = await this.planMedicationChange(appointmentId, appt.patientId, undefined, appt.patient.stripeCustomerId);
+      if (plan.mode !== 'unchanged' || !plan.subscriptionId) return false;
+      await this.linkVisitToLiveMedicationSubscription(
+        appointmentId,
+        plan.subscriptionId,
+        appt.patient.stripeCustomerId,
+        plan.newMonthly,
+      );
+      console.log(`✅ Visit ${appointmentId} continues the live medication subscription ${plan.subscriptionId}; no invoice`);
+      return true;
+    } catch (e: any) {
+      console.error(`linkIfCoveredByLiveSubscription(${appointmentId}) failed: ${e.message}`);
+      return false;
     }
   }
 
@@ -2930,6 +4075,25 @@ export class StripeService {
           throw error;
         }
       }
+    }
+
+    // A follow-up visit for a patient who already has a live medication
+    // subscription (from any visit) changes that subscription instead of
+    // starting a second one — the second one is what double-billed patients.
+    const plan = await this.planMedicationChange(appointmentId, userId, invoice, customerId);
+    if (plan.mode === 'review') {
+      throw new BadRequestException(
+        `${plan.reviewReason} Your doctor needs to review this prescription before it can be paid.`,
+      );
+    }
+    // Follow-ups for a patient already on a monthly plan are billed when the
+    // doctor submits (applyMedicationsAtSubmit); there is nothing to pay here.
+    if (plan.mode === 'unchanged') {
+      await this.linkVisitToLiveMedicationSubscription(appointmentId, plan.subscriptionId!, customerId, plan.newMonthly);
+      return { mode: 'unchanged', applied: true, requiresPayment: false, chargedToday: 0, newMonthly: plan.newMonthly, nextRenewal: plan.nextRenewal, premium: null };
+    }
+    if (plan.mode !== 'new') {
+      throw new BadRequestException('Your doctor has already applied this prescription to your monthly plan. Nothing to pay here.');
     }
 
     // P0 (M1): guard against duplicate medication subscriptions. Trust Stripe live, not just the
@@ -3263,6 +4427,7 @@ export class StripeService {
       throw new BadRequestException('Payment not completed');
     }
 
+
     // Get payment record with appointment and patient
     const payment = await this.prisma.medicationPayment.findFirst({
       where: { paymentIntent: paymentIntentId },
@@ -3419,27 +4584,7 @@ export class StripeService {
     // Calculate invoice to get item details for email
     const invoice = await this.calculateMedicationInvoice(payment.appointmentId, userId);
 
-    // Send confirmation email with invoice details
-    try {
-      const patient = payment.appointment.patient;
-      if (patient.email) {
-        await this.mailerService.sendMedicationPaymentConfirmationEmail(
-          patient.email,
-          `${patient.firstName} ${patient.lastName}`,
-          Number(payment.amount),
-          payment.appointmentId,
-          invoice.items,
-          invoice.isSubscribed,
-          invoice.discount,
-        );
-        console.log(`Medication payment confirmation email sent to ${patient.email}`);
-      } else {
-        console.warn(`Cannot send medication payment confirmation email: patient ${patient.id} has no email address`);
-      }
-    } catch (emailError) {
-      // Log error but don't fail the payment confirmation
-      console.error('Failed to send medication payment confirmation email:', emailError);
-    }
+    // No payment confirmation email: patients only hear about payments that need action.
 
     // --- Dual-write into the unified payment ledger (additive; Part A + B) ---
     // Existing medicationPayment logic above is untouched. Medication line items
@@ -3583,6 +4728,23 @@ export class StripeService {
     });
     if (!appointment) throw new NotFoundException('Appointment not found');
 
+    // A "charge now" still unpaid: resend that, not the whole plan.
+    const row = await this.prisma.medicationPayment.findUnique({ where: { appointmentId } });
+    if (row?.pendingChargeInvoiceId) {
+      const inv: any = await this.stripe.invoices.retrieve(row.pendingChargeInvoiceId);
+      const sub = row.stripeSubscriptionId ? await this.stripe.subscriptions.retrieve(row.stripeSubscriptionId).catch(() => null) : null;
+      const end = sub ? periodEndOf(sub) : null;
+      await this.sendMedicationChargePendingEmail(
+        appointmentId,
+        (inv.lines?.data || []).map((l: any) => ({ name: l.description || 'Medication', amount: (l.amount ?? 0) / 100 })),
+        { amount: Number(row.pendingChargeAmount ?? 0), reason: (row.pendingChargeReason as any) || 'declined' },
+        end ? new Date(end * 1000) : null,
+      );
+      return { sentAt: new Date() };
+    }
+    if (row?.billingAppliedAt) {
+      throw new BadRequestException('Nothing to pay: these medications are covered by the patient\'s monthly plan.');
+    }
     const payment = await this.getMedicationPaymentStatus(appointmentId, '', 'admin');
     if (this.isMedicationPaid(payment)) throw new BadRequestException('This patient has already paid for these medications.');
 
@@ -3594,6 +4756,74 @@ export class StripeService {
       })),
       total: invoice?.total ? Number(invoice.total) : null,
     });
+  }
+
+  /**
+   * A later visit (notes signed) that changed this same subscription: this
+   * visit's medication list is then history, and the later one is current.
+   */
+  private async laterVisitOnSameSubscription(appointmentId: string, payment: { stripeSubscriptionId: string | null; paidAt: Date | null }) {
+    if (!payment.stripeSubscriptionId) return null;
+    const later = await this.prisma.medicationPayment.findFirst({
+      where: {
+        stripeSubscriptionId: payment.stripeSubscriptionId,
+        status: 'SUCCEEDED',
+        appointmentId: { not: appointmentId },
+        paidAt: { gt: payment.paidAt ?? new Date(0) },
+        appointment: { notesSignedAt: { not: null } },
+      },
+      orderBy: { paidAt: 'desc' },
+      select: { appointmentId: true, appointment: { select: { appointmentDate: true } } },
+    });
+    return later ? { appointmentId: later.appointmentId, appointmentDate: later.appointment.appointmentDate } : null;
+  }
+
+  /**
+   * What this follow-up visit did to the patient's monthly plan, per medication,
+   * from what was saved when the doctor submitted: their answers on the
+   * prescription (planLink / billingStart / startsOn), the ledger row for a
+   * "charge now" that was paid, and the pending-charge fields for one that wasn't.
+   */
+  private async visitBillingSummary(appointmentId: string, payment: any) {
+    const appt = await this.prisma.appointment.findUnique({ where: { id: appointmentId }, select: { medications: true } });
+    const charge = await this.prisma.paymentRecord.findFirst({
+      where: { appointmentId, category: 'MEDICATION' as any, billing: 'ONE_TIME' as any, status: 'SUCCEEDED' as any },
+      orderBy: { paidAt: 'desc' },
+      select: { amount: true, paidAt: true },
+    });
+    const pending = payment.pendingChargeInvoiceId ? Number(payment.pendingChargeAmount ?? 0) : null;
+    const lines: any[] = [];
+    for (const entries of Object.values((appt?.medications as any) || {})) {
+      if (!Array.isArray(entries)) continue;
+      for (const e of entries as any[]) {
+        if (!e || typeof e !== 'object' || !e.name) continue;
+        const price = Number(e.priceOverride ?? 0);
+        const link = e.planLink || null;
+        const base = { name: e.name, detail: [e.strength, e.dose].filter(Boolean).join(' ') || null, monthly: price };
+        if (!link || link.kind === 'new') {
+          const status =
+            e.billingStart === 'next_invoice'
+              ? 'next_invoice'
+              : e.awaitingPayment
+                ? 'pending'
+                : charge
+                  ? 'charged'
+                  : 'moved_to_next_invoice'; // declined/no card and not paid before the renewal
+          lines.push({ ...base, status, startsOn: e.startsOn ?? null });
+        } else if (link.kind === 'replace') {
+          lines.push({ ...base, status: 'replaced', replaces: link.itemName ?? null, from: link.itemMonthly ?? null });
+        } else {
+          const from = typeof link.itemMonthly === 'number' ? link.itemMonthly : null;
+          lines.push({ ...base, status: from !== null && Math.abs(from - price) >= 0.005 ? 'price_changed' : 'continued', from });
+        }
+      }
+    }
+    return {
+      appliedAt: payment.billingAppliedAt,
+      charged: charge ? { amount: Number(charge.amount), paidAt: charge.paidAt } : null,
+      pending: pending !== null ? { amount: pending, reason: payment.pendingChargeReason } : null,
+      lines,
+    };
   }
 
   async getMedicationPaymentStatus(appointmentId: string, userId: string, userType?: string) {
@@ -3614,9 +4844,14 @@ export class StripeService {
       throw new BadRequestException('Unauthorized');
     }
 
-    const payment = await this.prisma.medicationPayment.findUnique({
+    let payment = await this.prisma.medicationPayment.findUnique({
       where: { appointmentId },
     });
+
+    // Same medications as the plan already being billed: covered, no invoice.
+    if (!payment && (await this.linkIfCoveredByLiveSubscription(appointmentId))) {
+      payment = await this.prisma.medicationPayment.findUnique({ where: { appointmentId } });
+    }
 
     if (!payment) {
       return {
@@ -3630,11 +4865,18 @@ export class StripeService {
     let subscriptionStatus: Stripe.Subscription.Status | null = null;
     let cancelAtPeriodEnd = false;
     let currentPeriodEnd: Date | null = null;
-    
+    let subscriptionStartedAt: Date | null = null;
+    let currentMonthly: number | null = null;
+
     if (payment.stripeSubscriptionId) {
       try {
         const subscription = await this.stripe.subscriptions.retrieve(payment.stripeSubscriptionId);
         subscriptionStatus = subscription.status;
+        // The plan's real start (not when this visit was linked to it) and what
+        // it bills now, after any follow-up visit changed it.
+        subscriptionStartedAt = subscription.start_date ? new Date(subscription.start_date * 1000) : null;
+        currentMonthly =
+          subscription.items.data.reduce((t, it) => t + (it.price.unit_amount ?? 0) * (it.quantity ?? 1), 0) / 100;
         // A cancellation can be scheduled via cancel_at_period_end OR a cancel_at timestamp
         // (the Stripe Billing Portal / dashboard use cancel_at). Treat either as canceling so a
         // cancellation done directly in Stripe is reflected here.
@@ -3740,6 +4982,17 @@ export class StripeService {
       paidAt: payment.paidAt,
       paymentIntent: payment.paymentIntent,
       subscriptionId: payment.stripeSubscriptionId,
+      // Follow-up billed to the existing monthly plan when the doctor submitted:
+      // the visit didn't start a subscription, so paidAt isn't a start date.
+      billingAppliedAt: payment.billingAppliedAt,
+      subscriptionStartedAt,
+      nextBillingDate: currentPeriodEnd,
+      currentMonthly,
+      supersededBy: await this.laterVisitOnSameSubscription(appointmentId, payment),
+      visitBilling: payment.billingAppliedAt ? await this.visitBillingSummary(appointmentId, payment) : null,
+      pendingCharge: payment.pendingChargeInvoiceId
+        ? { amount: Number(payment.pendingChargeAmount ?? 0), reason: payment.pendingChargeReason }
+        : null,
     };
   }
 
@@ -4140,4 +5393,104 @@ function periodStartOf(sub: any): any {
 }
 function periodEndOf(sub: any): any {
   return sub?.current_period_end ?? sub?.items?.data?.[0]?.current_period_end ?? null;
+}
+
+/** Short stable token from free text, for idempotency keys. */
+function norm16(s: string): string {
+  return createHash('sha1').update((s || '').trim().toLowerCase()).digest('hex').slice(0, 16);
+}
+
+/** What happened when the doctor submitted a prescription (applyMedicationsAtSubmit). */
+export interface MedicationSubmitResult {
+  mode: 'new' | 'unchanged' | 'update' | 'review' | 'none' | 'applied' | 'charge_failed';
+  message: string;
+  /** charge_failed: the saved card couldn't be charged; nothing changed yet. */
+  chargeFailure?: {
+    amount: number;
+    card: { brand: string; last4: string } | null;
+    reason: string | null;
+    medications: string[];
+    nextRenewal: Date | null;
+  };
+  newMonthly?: number;
+  nextRenewal?: Date | null;
+  chargedToday?: number;
+  pendingCharge?: { amount: number; reason: 'declined' | 'no_card' } | null;
+}
+
+/** The medications a live subscription bills, matched back to the catalogue where possible. */
+function liveMedicationItems(sub: Stripe.Subscription) {
+  return sub.items.data.map((it) => {
+    const product: any = it.price.product;
+    return {
+      itemId: it.id,
+      medicationId:
+        it.price.metadata?.medicationId || (typeof product === 'object' ? product?.metadata?.medicationId : '') || null,
+      name: typeof product === 'object' && !product?.deleted ? product.name : '',
+      cents: (it.price.unit_amount ?? 0) * (it.quantity ?? 1),
+      /** The visit whose prescription created this price (follow-up adds and swaps set it). */
+      appointmentId: it.price.metadata?.appointmentId || null,
+    };
+  });
+}
+
+/** Same prescription contents → same Stripe objects on a retry or double click. */
+function medicationChangeIdem(appointmentId: string, plan: MedicationChangePlan): string {
+  const contentKey = createHash('sha1')
+    .update(JSON.stringify(plan.lines.map((l) => [l.action, l.medicationId, l.toCents, l.itemId, l.billingStart])))
+    .digest('hex')
+    .slice(0, 16);
+  return `medupd-${appointmentId}-${contentKey}`;
+}
+
+/** One prescribed or billed medication and what a follow-up visit does to it. See planMedicationChange. */
+export interface MedicationPlanLine {
+  action: 'continue' | 'change' | 'add' | 'stop';
+  medicationId: string | null;
+  name: string;
+  detail: string | null;
+  dosageSnapshot: string | null;
+  /** Monthly cents on the live subscription today (null for an add). */
+  fromCents: number | null;
+  /** Monthly cents after this visit (null for a stop). */
+  toCents: number | null;
+  /** The live subscription item this line continues, changes or stops. */
+  itemId: string | null;
+  /** For an add: full monthly price today, or first billed on the next invoice. */
+  billingStart: 'now' | 'next_invoice';
+  /** For a change the doctor marked "replaces": the plan line it replaces. */
+  replacesName: string | null;
+}
+
+/**
+ * The doctor's answer, saved on each prescribed medication: which line of the
+ * patient's live subscription it continues or replaces, or that it is new.
+ */
+export interface MedicationPlanLink {
+  kind: 'continue' | 'replace' | 'new';
+  subscriptionId: string | null;
+  itemId: string | null;
+  itemName: string | null;
+}
+
+function parsePlanLink(raw: any): MedicationPlanLink | null {
+  if (!raw || typeof raw !== 'object' || !['continue', 'replace', 'new'].includes(raw.kind)) return null;
+  const str = (v: any) => (typeof v === 'string' && v ? v : null);
+  const link = { kind: raw.kind, subscriptionId: str(raw.subscriptionId), itemId: str(raw.itemId), itemName: str(raw.itemName) };
+  return link.kind !== 'new' && !link.itemId ? null : link;
+}
+
+export interface MedicationChangePlan {
+  mode: 'new' | 'unchanged' | 'update' | 'review';
+  /** Why the prescription needs the doctor again (mode review). */
+  reviewReason: string | null;
+  subscriptionId: string | null;
+  /** The live subscription was set to cancel; confirming resumes it. */
+  resumesCancelled: boolean;
+  nextRenewal: Date | null;
+  currentMonthly: number;
+  newMonthly: number;
+  /** Full monthly price of the medications the doctor chose to charge now. */
+  dueToday: number;
+  lines: MedicationPlanLine[];
 }

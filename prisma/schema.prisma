@@ -77,6 +77,15 @@ model User {
   // Force password change (set true for admin-created patients)
   mustChangePassword Boolean @default(false)
 
+  // Booked a paid intro call with just their details — no password, no account
+  // yet. Signing up later with the same email upgrades THIS record (same id, so
+  // the intro call stays in their history) and clears the flag. Login and
+  // password reset treat a guest as "no account yet".
+  isIntroGuest Boolean @default(false)
+  // When an intro-call guest signed up (became a full patient). Null for everyone
+  // else. Powers the "Converted from intro call" tag and conversion stats.
+  introConvertedAt DateTime?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -567,12 +576,21 @@ model MedicationPayment {
   currency          String   @default("usd")
   status            PaymentStatus @default(PENDING)
   paymentIntent     String?  @unique // Stripe payment intent ID (for initial setup)
-  stripeSubscriptionId String? @unique // Stripe subscription ID for monthly billing
+  stripeSubscriptionId String? // Stripe subscription ID for monthly billing. Not unique: follow-up visits that continue or change the plan share the patient's one subscription.
   stripeCustomerId String? // Stripe customer ID
   paidAt            DateTime?
   subscriptionStatus String? // active, canceling, canceled, etc.
   subscriptionCanceledAt DateTime? // When cancellation was requested
   subscriptionEndDate DateTime? // When subscription will end (current_period_end)
+
+  // Follow-up visits: billing ran when the doctor submitted (locks the prescription).
+  billingAppliedAt DateTime?
+  // "Charge now" the saved card declined, or no card on file: an open one-off
+  // Stripe invoice the patient can pay until the next invoice date, when it is
+  // voided and the medication bills with the renewal.
+  pendingChargeInvoiceId String?
+  pendingChargeAmount Decimal? @db.Decimal(10, 2)
+  pendingChargeReason String? // declined | no_card
 
   // Partner platform-credit applied to this medication order's FIRST invoice only
   // (never recurring months) — same pattern as Payment/WelcomeOrder.
@@ -587,6 +605,7 @@ model MedicationPayment {
   // Relations
   appointment       Appointment @relation("MedicationPayments", fields: [appointmentId], references: [id], onDelete: Restrict)
 
+  @@index([stripeSubscriptionId])
   @@map("medication_payments")
 }
 
@@ -920,6 +939,10 @@ model Appointment {
   // when the notes are signed (time = sign time rounded to the hour). Hidden from
   // the patient until signed and excluded from appointment stats and slot math.
   isEncounter                     Boolean   @default(false)
+  // 15-minute paid intro call booked from the public site without an account.
+  // Shown with an "Intro call" tag on the doctor side; the doctor is never named
+  // to the guest.
+  isIntroCall                     Boolean   @default(false)
   encounterSourceAppointmentId    String?   // the visit it was started from
   
   createdAt         DateTime @default(now())
@@ -941,6 +964,7 @@ model Appointment {
   rescheduleLogs    AppointmentRescheduleLog[]
 
   @@index([isEncounter])
+  @@index([isIntroCall])
   @@map("appointments")
 }
 
