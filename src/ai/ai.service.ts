@@ -455,7 +455,7 @@ Answer with JSON only:
     let raw = '';
     try {
       const response = await client.models.generateContent({
-        model: this.configService.get<string>('GEMINI_DATE_MODEL') || 'gemini-2.5-flash',
+        model: this.getModel(),
         contents: [{ role: 'user', parts: [{ text: prompt }, ...fileParts] }] as any,
         config: { responseMimeType: 'application/json', temperature: 0, topP: 0.1 },
       });
