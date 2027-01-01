@@ -1,6 +1,52 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { ProfileUpdateDto } from '../auth/dto/auth.dto';
+
+/**
+ * Server-side copy of the patient profile rules (frontend: profileValidation.ts).
+ * Only fields present in the update are checked; a blank value for a required
+ * field is refused rather than silently wiping it.
+ */
+function validateProfileUpdate(d: ProfileUpdateDto): Partial<ProfileUpdateDto> {
+  const errors: string[] = [];
+  const out: any = {};
+  const has = (k: string) => Object.prototype.hasOwnProperty.call(d, k) && (d as any)[k] !== undefined;
+  const str = (k: string) => String((d as any)[k] ?? '').trim();
+
+  for (const k of ['firstName', 'lastName', 'gender', 'state', 'completeAddress', 'city']) {
+    if (has(k)) {
+      if (!str(k)) errors.push(`${k} is required.`);
+      else out[k] = str(k);
+    }
+  }
+
+  if (has('zipcode')) {
+    const zip = str('zipcode');
+    if (!/^\d{5}(-\d{4})?$/.test(zip)) errors.push('Enter a 5-digit ZIP code, e.g. 75201.');
+    else out.zipcode = zip;
+  }
+
+  if (has('primaryPhone')) {
+    const digits = str('primaryPhone').replace(/\D/g, '');
+    const ten = digits.length === 10 ? digits : digits.length === 11 && digits.startsWith('1') ? digits.slice(1) : null;
+    if (!ten) errors.push('Enter a 10-digit US mobile number.');
+    else out.primaryPhone = `+1${ten}`;
+  }
+
+  if (has('dateOfBirth') && str('dateOfBirth')) {
+    const dob = new Date(str('dateOfBirth'));
+    const now = new Date();
+    let age = now.getFullYear() - dob.getFullYear();
+    const m = now.getMonth() - dob.getMonth();
+    if (m < 0 || (m === 0 && now.getDate() < dob.getDate())) age--;
+    if (Number.isNaN(dob.getTime()) || dob > now) errors.push('Enter a valid date of birth.');
+    else if (age < 18) errors.push('You must be 18 or older to use FormaMD.');
+    else if (age > 120) errors.push('Check the year of your date of birth.');
+  }
+
+  if (errors.length) throw new BadRequestException(errors.join(' '));
+  return out;
+}
 
 @Injectable()
 export class UsersService {
@@ -28,8 +74,10 @@ export class UsersService {
 
 
   async updateProfile(id: string, updateData: ProfileUpdateDto) {
+    // Validated, trimmed and normalised values (e.g. phone → +1XXXXXXXXXX).
+    const cleaned = validateProfileUpdate(updateData);
     // Create a new object with converted date fields for Prisma
-    const prismaUpdateData: any = { ...updateData };
+    const prismaUpdateData: any = { ...updateData, ...cleaned };
     
     // Handle date fields conversion
     if (updateData.dateOfBirth) {
