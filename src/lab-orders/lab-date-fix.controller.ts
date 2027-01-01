@@ -4,18 +4,15 @@ import {
   Get,
   HttpCode,
   HttpStatus,
-  NotFoundException,
   Param,
   ParseUUIDPipe,
   Patch,
   Post,
   Query,
   Req,
-  UnauthorizedException,
 } from '@nestjs/common';
 import { ApiExcludeController } from '@nestjs/swagger';
 import { Request } from 'express';
-import * as crypto from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { AiService } from '../ai/ai.service';
 import { LabOrdersService } from './lab-orders.service';
@@ -26,9 +23,8 @@ import { LabOrdersService } from './lab-orders.service';
  * results, and lets each one's lab date be read from its results by AI (or
  * typed in) one at a time. Used by the frontend page /lab-date-fix.
  *
- * No login: every request must carry ?key= matching the LAB_DATE_FIX_KEY env
- * var. Without that env var the whole thing answers 404, so removing the env
- * var switches it off. Delete this file (and the page) once the dates are done.
+ * No login and no key: open to anyone, on purpose, while the dates are being
+ * fixed. Delete this file (and the page) once the dates are done.
  */
 @ApiExcludeController()
 @Controller('lab-date-fix')
@@ -39,19 +35,8 @@ export class LabDateFixController {
     private readonly labOrders: LabOrdersService,
   ) {}
 
-  private assertKey(key: string | undefined) {
-    const expected = process.env.LAB_DATE_FIX_KEY?.trim();
-    if (!expected || expected.length < 24) throw new NotFoundException();
-    const given = Buffer.from(String(key ?? ''));
-    const want = Buffer.from(expected);
-    if (given.length !== want.length || !crypto.timingSafeEqual(given, want)) {
-      throw new UnauthorizedException('Invalid or missing key');
-    }
-  }
-
   @Get('orders')
-  async list(@Query('key') key: string, @Query('search') search?: string) {
-    this.assertKey(key);
+  async list(@Query('search') search?: string) {
     const q = search?.trim();
     const orders = await this.prisma.labOrder.findMany({
       where: {
@@ -123,12 +108,7 @@ export class LabDateFixController {
   /** Reads the draw date from this order's results with AI and saves it as the lab date. */
   @Post('orders/:id/extract')
   @HttpCode(HttpStatus.OK)
-  async extract(
-    @Query('key') key: string,
-    @Param('id', ParseUUIDPipe) id: string,
-    @Req() req: Request,
-  ) {
-    this.assertKey(key);
+  async extract(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
     // A signed-in admin's token (if the browser has one) is only forwarded when
     // a result file has to be fetched from another backend.
     const result = await this.ai.applyLabCollectionDate(
@@ -141,11 +121,9 @@ export class LabDateFixController {
   /** The date typed in by hand, when the AI couldn't find one ("YYYY-MM-DD", or null to clear). */
   @Patch('orders/:id/date')
   async setDate(
-    @Query('key') key: string,
     @Param('id', ParseUUIDPipe) id: string,
     @Body('scheduledDate') scheduledDate: string | null,
   ) {
-    this.assertKey(key);
     const order = await this.labOrders.setScheduledDate(
       id,
       scheduledDate || null,
